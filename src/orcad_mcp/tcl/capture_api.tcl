@@ -51,7 +51,9 @@ proc ::orcadMcp::api::forPages {d schVar pgVar pgNameVar body} {
         set pg [$pit NextPage $st]
         while {$pg ne "NULL"} {
             set pgName [getName $pg]
-            uplevel 1 $body
+            set code [catch {uplevel 1 $body} res opts]
+            if {$code == 1} { delete_DboSchematicPagesIter $pit; delete_DboLibViewsIter $it; return -options $opts $res }
+            if {$code == 3} { break }
             set pg [$pit NextPage $st]
         }
         delete_DboSchematicPagesIter $pit
@@ -66,7 +68,10 @@ proc ::orcadMcp::api::forInsts {pg instVar body} {
     set iit [$pg NewPartInstsIter $st]
     set inst [$iit NextPartInst $st]
     while {$inst ne "NULL"} {
-        uplevel 1 $body
+        # continue/break in body must not skip advancing the iterator (that loops forever inside Capture)
+        set code [catch {uplevel 1 $body} res opts]
+        if {$code == 1} { delete_DboPagePartInstsIter $iit; return -options $opts $res }
+        if {$code == 3} { break }
         set inst [$iit NextPartInst $st]
     }
     delete_DboPagePartInstsIter $iit
@@ -205,12 +210,15 @@ proc ::orcadMcp::api::setPartProperty {path ref name value} {
     set cn [DboTclHelper_sMakeCString $name]
     set cv [DboTclHelper_sMakeCString $value]
     forPages $d sch pg pgName {
+        set hit 0
         forInsts $pg inst {
             if {[instRef $inst] eq $ref} {
                 $inst SetEffectivePropStringValue $cn $cv
-                incr n
+                incr n; incr hit
             }
         }
+        # instance edits are only written with the page (DboSession_SaveDesign alone did not keep them)
+        if {$hit} { savePage $d $sch $pg }
     }
     # Occurrences carry their own values in a hierarchical design (the netlist reads these): set those whose
     # occurrence reference (U4A) or package reference (U4) matches.
@@ -283,4 +291,232 @@ proc ::orcadMcp::api::selection {} {
         lappend out [jo {*}$f]
     }
     ja $out
+}
+
+# ================================================================ editing (Dbo, no UI)
+# Pages are written with DboSchematic_SavePage: DboSession_SaveDesign alone did not write new page objects.
+proc ::orcadMcp::api::libPath {lib} {
+    if {[file exists $lib]} { return [file normalize $lib] }
+    set base [file join [file dirname [file dirname [file dirname [info nameofexecutable]]]] tools capture library]
+    foreach cand [list $lib $lib.olb [string tolower $lib].olb] {
+        foreach dir [list $base [file join $base pspice]] {
+            set f [file join $dir $cand]
+            if {[file exists $f]} { return [file normalize $f] }
+            foreach g [glob -nocomplain -directory $dir *] { if {[string equal -nocase [file tail $g] $cand]} { return [file normalize $g] } }
+        }
+    }
+    error "library not found: $lib (give a path to the .olb)"
+}
+proc ::orcadMcp::api::openLib {lib} {
+    set st [DboState]
+    set l [DboSession_GetLib $::DboSession_s_pDboSession [DboTclHelper_sMakeCString [libPath $lib]] $st]
+    if {$l eq "NULL"} { error "could not open library $lib" }
+    return $l
+}
+proc ::orcadMcp::api::libParts {lib {pattern *}} {
+    set st [DboState]
+    set l [openLib $lib]
+    set out {}
+    set it [$l NewPartsIter $st]
+    set p [$it Next $st]
+    while {$p ne "NULL"} {
+        set c [cstr]; $p GetName $c; set n [str $c]
+        if {[string match -nocase $pattern $n]} { lappend out [js $n] }
+        set p [$it Next $st]
+    }
+    jo library [js [libPath $lib]] parts [ja $out]
+}
+proc ::orcadMcp::api::findPage {d schName pageName} {
+    set found {}
+    forPages $d sch pg pn {
+        if {($schName eq "" || [string equal -nocase $sch $schName]) && ($pageName eq "" || [string equal -nocase $pn $pageName])} {
+            lappend found [list $sch $pn $pg]
+        }
+    }
+    if {[llength $found] == 0} { error "no page '$pageName' in schematic '$schName'" }
+    if {[llength $found] > 1} {
+        set names {}; foreach f $found { lappend names "[lindex $f 0]/[lindex $f 1]" }
+        error "several pages match; give schematic and page: [join $names {, }]"
+    }
+    return [lindex $found 0]
+}
+proc ::orcadMcp::api::savePage {d sch pg} {
+    set st [DboState]
+    $pg MarkModified
+    set s [$d GetSchematic [DboTclHelper_sMakeCString $sch] $st]
+    DboSchematic_SavePage $s $pg
+    $d SaveSchematic $s
+}
+proc ::orcadMcp::api::pt {x y upi} { DboTclHelper_sMakeCPoint [expr {int(round($x * $upi))}] [expr {int(round($y * $upi))}] }
+proc ::orcadMcp::api::pinInfo {inst upi} {
+    set st [DboState]
+    set out {}
+    set it [$inst NewPinsIter $st]
+    set p [$it NextPin $st]
+    while {$p ne "NULL"} {
+        set a [cstr]; $p GetPinNumber $a
+        set b [cstr]; $p GetPinName $b
+        set h [$p GetOffsetHotSpot $st]
+        set n [$p GetNet $st]; set net ""
+        if {$n ne "NULL"} { set c [cstr]; $n GetNetName $c; set net [str $c] }
+        lappend out [jo number [js [str $a]] name [js [str $b]] net [js $net] \
+            x_in [jnum [expr {double([DboTclHelper_sGetCPointX $h]) / $upi}]] y_in [jnum [expr {double([DboTclHelper_sGetCPointY $h]) / $upi}]]]
+        set p [$it NextPin $st]
+    }
+    delete_DboPartInstPinsIter $it
+    ja $out
+}
+proc ::orcadMcp::api::partPins {path ref} {
+    set d [design $path]
+    set out {}
+    forPages $d sch pg pn {
+        set upi [$pg GetDocUnitsPerInch]
+        forInsts $pg inst {
+            if {[instRef $inst] eq $ref} {
+                set p [dict create {*}[effProps $inst]]
+                lappend out [jo ref [js $ref] part_reference [js [dget $p {Part Reference}]] schematic [js $sch] page [js $pn] pins [pinInfo $inst $upi]]
+            }
+        }
+    }
+    if {$out eq ""} { error "no part with reference $ref" }
+    ja $out
+}
+proc ::orcadMcp::api::placePart {path lib part ref x y rot mirror unit schName pageName props} {
+    set st [DboState]
+    set d [design $path]
+    lassign [findPage $d $schName $pageName] sch pn pg
+    set upi [$pg GetDocUnitsPerInch]
+    set l [openLib $lib]
+    set pkgName [lindex [split $part .] 0]
+    set view [expr {[string first . $part] >= 0 ? $part : "$part.Normal"}]
+    set pkg [DboLib_GetPackage $l [DboTclHelper_sMakeCString $pkgName] $st]
+    if {$pkg eq "NULL"} { error "no package '$pkgName' in [libPath $lib] (see capture_list_library_parts)" }
+    set dev [DboPackage_GetDevice $pkg $unit $st]
+    if {$dev eq "NULL"} { error "package $pkgName has no unit $unit" }
+    set cell [$dev GetCell $st]
+    set lp [$cell GetPart [DboTclHelper_sMakeCString $view] $st]
+    if {$lp eq "NULL"} { error "no part view '$view' for package $pkgName" }
+    set inst [$pg NewPlacedInst $st [DboTclHelper_sMakeCString ""] [DboTclHelper_sMakeCString $pkgName] $lp $dev [pt $x $y $upi] [expr {int($rot / 90) % 4}] [expr {$mirror ? 1 : 0}]]
+    if {$inst eq "NULL" || [$st OK] != 1} { error "NewPlacedInst failed" }
+    if {$ref ne ""} { $inst SetReference [DboTclHelper_sMakeCString $ref] }
+    foreach {k v} $props { $inst SetEffectivePropStringValue [DboTclHelper_sMakeCString $k] [DboTclHelper_sMakeCString $v] }
+    savePage $d $sch $pg
+    set c [cstr]; $inst GetName $c
+    jo ref [js [instRef $inst]] instance [js [str $c]] schematic [js $sch] page [js $pn] pins [pinInfo $inst $upi] saved false
+}
+proc ::orcadMcp::api::addWire {path coords schName pageName} {
+    set st [DboState]
+    set d [design $path]
+    lassign [findPage $d $schName $pageName] sch pn pg
+    set upi [$pg GetDocUnitsPerInch]
+    if {[llength $coords] < 4 || [llength $coords] % 2} { error "points must be x1 y1 x2 y2 ... (inches)" }
+    set segs {}
+    for {set i 0} {$i + 3 < [llength $coords]} {incr i 2} {
+        lassign [lrange $coords $i [expr {$i+3}]] x1 y1 x2 y2
+        if {$x1 != $x2 && $y1 != $y2} { error "segment $x1,$y1 -> $x2,$y2 is diagonal: wires must be horizontal or vertical" }
+        set w [$pg NewWireScalar $st [pt $x1 $y1 $upi] [pt $x2 $y2 $upi]]
+        if {$w eq "NULL"} { error "NewWireScalar failed" }
+        lappend segs [ja [list [jnum $x1] [jnum $y1] [jnum $x2] [jnum $y2]]]
+    }
+    savePage $d $sch $pg
+    jo schematic [js $sch] page [js $pn] segments [ja $segs] saved false
+}
+proc ::orcadMcp::api::pinXY {d ref num} {
+    set st [DboState]
+    set hits {}
+    forPages $d sch pg pn {
+        forInsts $pg inst {
+            if {[instRef $inst] eq $ref} {
+            set it [$inst NewPinsIter $st]
+            set p [$it NextPin $st]
+            while {$p ne "NULL"} {
+                set a [cstr]; $p GetPinNumber $a; set b [cstr]; $p GetPinName $b
+                if {[str $a] eq $num || [str $b] eq $num} {
+                    set h [$p GetOffsetHotSpot $st]
+                    set upi [$pg GetDocUnitsPerInch]
+                    lappend hits [list $sch $pn [expr {double([DboTclHelper_sGetCPointX $h]) / $upi}] [expr {double([DboTclHelper_sGetCPointY $h]) / $upi}]]
+                }
+                set p [$it NextPin $st]
+            }
+            delete_DboPartInstPinsIter $it
+            }
+        }
+    }
+    if {[llength $hits] != 1} { error "pin $ref.$num: [llength $hits] matches" }
+    return [lindex $hits 0]
+}
+proc ::orcadMcp::api::connectPins {path refA pinA refB pinB via} {
+    set d [design $path]
+    lassign [pinXY $d $refA $pinA] s1 p1 x1 y1
+    lassign [pinXY $d $refB $pinB] s2 p2 x2 y2
+    if {$s1 ne $s2 || $p1 ne $p2} { error "$refA.$pinA and $refB.$pinB are on different pages: use net labels / off-page connectors" }
+    if {$x1 == $x2 || $y1 == $y2} {
+        set pts [list $x1 $y1 $x2 $y2]
+    } elseif {$via eq "vertical_first"} {
+        set pts [list $x1 $y1 $x1 $y2 $x2 $y2]
+    } else {
+        set pts [list $x1 $y1 $x2 $y1 $x2 $y2]
+    }
+    addWire $path $pts $s1 $p1
+}
+proc ::orcadMcp::api::addPower {path name symbol x y rot schName pageName} {
+    set st [DboState]
+    set d [design $path]
+    lassign [findPage $d $schName $pageName] sch pn pg
+    set upi [$pg GetDocUnitsPerInch]
+    set l [openLib capsym]
+    set sym [DboLib_GetGlobalSymbol $l [DboTclHelper_sMakeCString $symbol] $st]
+    if {$sym eq "NULL"} { error "no power symbol '$symbol' in capsym.olb (VCC, VCC_ARROW, VCC_BAR, VCC_CIRCLE, GND, GND_POWER, GND_SIGNAL, GND_EARTH ...)" }
+    set px [expr {int(round($x * $upi))}]; set py [expr {int(round($y * $upi))}]
+    set g [$pg NewGlobal $st [DboTclHelper_sMakeCString $name] $sym [DboTclHelper_sMakeCPoint $px $py] [expr {int($rot / 90) % 4}]]
+    if {$g eq "NULL"} { error "NewGlobal failed" }
+    # x,y is where the symbol must connect: its hotspot sits away from its origin, so place it again shifted by that.
+    set h [$g GetOffsetHotSpot $st]
+    set dx [expr {$px - [DboTclHelper_sGetCPointX $h]}]; set dy [expr {$py - [DboTclHelper_sGetCPointY $h]}]
+    if {$dx != 0 || $dy != 0} {
+        $pg DeleteGlobal $g
+        set g [$pg NewGlobal $st [DboTclHelper_sMakeCString $name] $sym [DboTclHelper_sMakeCPoint [expr {$px + $dx}] [expr {$py + $dy}]] [expr {int($rot / 90) % 4}]]
+        if {$g eq "NULL"} { error "NewGlobal failed" }
+    }
+    savePage $d $sch $pg
+    set h [$g GetOffsetHotSpot $st]
+    jo net [js $name] symbol [js $symbol] schematic [js $sch] page [js $pn] \
+        connects_at [ja [list [jnum [expr {double([DboTclHelper_sGetCPointX $h]) / $upi}]] [jnum [expr {double([DboTclHelper_sGetCPointY $h]) / $upi}]]]] saved false
+}
+proc ::orcadMcp::api::addNetLabel {path name x y schName pageName} {
+    set st [DboState]
+    set d [design $path]
+    lassign [findPage $d $schName $pageName] sch pn pg
+    set upi [$pg GetDocUnitsPerInch]
+    set px [expr {int(round($x * $upi))}]; set py [expr {int(round($y * $upi))}]
+    set hit ""
+    set it [$pg NewWiresIter $st]
+    set w [$it NextWire $st]
+    while {$w ne "NULL"} {
+        set a [$w GetStartPoint $st]; set b [$w GetEndPoint $st]
+        set ax [DboTclHelper_sGetCPointX $a]; set ay [DboTclHelper_sGetCPointY $a]
+        set bx [DboTclHelper_sGetCPointX $b]; set by [DboTclHelper_sGetCPointY $b]
+        if {($ax == $bx && $px == $ax && $py >= min($ay,$by) && $py <= max($ay,$by)) ||
+            ($ay == $by && $py == $ay && $px >= min($ax,$bx) && $px <= max($ax,$bx))} { set hit $w; break }
+        set w [$it NextWire $st]
+    }
+    delete_DboPageWiresIter $it
+    if {$hit eq ""} { error "no wire passes through ($x, $y) on $sch/$pn" }
+    set a [$hit NewAlias $st [DboTclHelper_sMakeCString $name] [DboTclHelper_sMakeCPoint $px [expr {$py - 5}]] [DboTclHelper_sMakeLOGFONT] 0 48]
+    if {$a eq "NULL"} { error "NewAlias failed" }
+    savePage $d $sch $pg
+    jo net [js $name] schematic [js $sch] page [js $pn] saved false
+}
+proc ::orcadMcp::api::deletePart {path ref} {
+    set st [DboState]
+    set d [design $path]
+    set n 0
+    forPages $d sch pg pn {
+        set del {}
+        forInsts $pg inst { if {[instRef $inst] eq $ref} { lappend del $inst } }
+        foreach inst $del { $pg DeletePartInst $inst; incr n }
+        if {[llength $del]} { savePage $d $sch $pg }
+    }
+    if {$n == 0} { error "no part with reference $ref" }
+    jo ref [js $ref] deleted $n saved false
 }

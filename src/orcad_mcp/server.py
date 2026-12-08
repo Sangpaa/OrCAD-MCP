@@ -23,10 +23,13 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
 - Netlist / BOM: capture_netlist and capture_bom run pstswp on the SAVED .dsn (no Capture needed): flat nets with
   pin numbers, and a grouped BOM. Every part needs a PCB Footprint.
 - Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
-- Placing parts or drawing wires is not supported: Dbo NewPlacedInst/NewWireScalar objects were not saved by
-  DboSession_SaveDesign (not on the page after reopening), and SelectPMItem + OPage was followed by Capture
-  crashes. Probing DboTclBom_GetBOMJSON crashed Capture once and CloseProject made it exit once (causes not
-  isolated): avoid both through capture_tcl.
+- Draw: capture_list_library_parts -> capture_place_part (returns pin coordinates) -> capture_connect_pins /
+  capture_add_wire, capture_add_power, capture_add_net_label, capture_delete_part -> capture_save_design ->
+  capture_netlist or capture_check_design to confirm the connections. These edit the database: an open page
+  window does not redraw until reopened.
+- Avoid through capture_tcl: SelectPMItem + OPage (followed by Capture crashes), DboTclBom_GetBOMJSON and
+  CloseProject (each made Capture exit once), page UpdatePageState / pin GetWire (one crash), and continue/break
+  inside your own Dbo iterator loops without advancing the iterator (Capture hangs).
 - Opening a design can crash Capture (the PSpice sample lowpass.opj did, from any path); capture_launch reports it.
 - A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
 
@@ -226,12 +229,12 @@ def capture_list_occurrences(design: str = "", with_properties: bool = False) ->
 
 @mcp.tool()
 def capture_netlist(design: str, out_dir: str = "", footprint_prop: str = "PCB Footprint",
-                    include_nets: bool = True, long_names: bool = False) -> str:
+                    include_nets: bool = True, long_names: bool = True) -> str:
     """Create the PCB Editor (Allegro) netlist of a .dsn with pstswp and return flat parts and nets
     (net -> ["U1.6", ...], pin numbers). Runs from the file on disk, so save edits first (capture_save_design).
     out_dir defaults to a temp folder; point it at <project>/allegro to feed a board. Every part needs footprint_prop.
-    long_names passes a 255-character name limit to pstswp instead of 31 (pstswp option -l; 31 is assumed to be
-    Capture's default, not verified)."""
+    long_names: pstswp's -l name limit 255 (default) instead of 31; with 31, longer part names were truncated
+    ("renamed") and could merge distinct parts."""
     def f():
         r = netlist.generate(design, out_dir or None, footprint_prop, long_names=long_names)
         if not include_nets:
@@ -245,6 +248,96 @@ def capture_bom(design: str, footprint_prop: str = "PCB Footprint") -> str:
     """Bill of materials of a .dsn (saved file), grouped by part / value / footprint with quantities and
     occurrence references, built from the flat netlist."""
     return _run(netlist.bom, design, footprint_prop)
+
+
+@mcp.tool()
+def capture_list_library_parts(library: str, pattern: str = "*") -> str:
+    """Parts in a Capture library (.olb path, or a name under the install's library folder such as 'Discrete',
+    'Connector', 'pspice/analog'). pattern is a glob on the part name ('R*', '*LS08*')."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::libParts {q(library)} {q(pattern)}", 120)
+
+
+def _tcl_list(items) -> str:
+    return "[list " + " ".join(capture.tcl_quote(i) for i in items) + "]"
+
+
+@mcp.tool()
+def capture_place_part(library: str, part: str, x_in: float, y_in: float, ref: str = "", rotation: int = 0,
+                       mirror: bool = False, unit: int = 0, properties: dict[str, str] | None = None,
+                       schematic: str = "", page: str = "", design: str = "") -> str:
+    """Place a library part on a schematic page (database edit, no GUI): part is the package name ('R', '74LS08')
+    or a view ('R.Normal'); x_in/y_in in inches from the page origin (top-left, y down); rotation 0/90/180/270;
+    unit = section index for multi-part packages (0 = A). properties e.g. {"Value": "10k", "PCB Footprint": "0603"}.
+    Returns the pins with their coordinates (wire to those). schematic/page are needed when the design has several.
+    An open page window does not redraw: close and reopen the page to see it. Not on disk until capture_save_design."""
+    q = capture.tcl_quote
+    props = [x for kv in (properties or {}).items() for x in kv]
+    return _run(capture.tcl_json, f"::orcadMcp::api::placePart {q(design)} {q(library)} {q(part)} {q(ref)} {float(x_in)} "
+                f"{float(y_in)} {int(rotation)} {1 if mirror else 0} {int(unit)} {q(schematic)} {q(page)} {_tcl_list(props)}", 120)
+
+
+@mcp.tool()
+def capture_part_pins(ref: str, design: str = "") -> str:
+    """Pins of a part (every section): number, name, net, and connection point in inches."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::partPins {q(design)} {q(ref)}", 60)
+
+
+@mcp.tool()
+def capture_add_wire(points: list[list[float]], schematic: str = "", page: str = "", design: str = "") -> str:
+    """Draw a wire through points [[x,y], ...] in inches; each segment horizontal or vertical. A wire connects
+    where its END lands on a pin's connection point (see capture_part_pins) or on another wire's end."""
+    q = capture.tcl_quote
+    flat = [float(c) for p in points for c in p]
+    return _run(capture.tcl_json, f"::orcadMcp::api::addWire {q(design)} {_tcl_list(flat)} {q(schematic)} {q(page)}", 120)
+
+
+@mcp.tool()
+def capture_connect_pins(ref_a: str, pin_a: str, ref_b: str, pin_b: str, route: str = "horizontal_first",
+                         design: str = "") -> str:
+    """Wire pin_a of ref_a to pin_b of ref_b (pin number or name) on the same page with an L-shaped route
+    (route: horizontal_first | vertical_first). The route is not checked for crossing other pins: a wire end
+    landing on another pin connects it too. Check with capture_netlist after saving."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::connectPins {q(design)} {q(ref_a)} {q(pin_a)} {q(ref_b)} {q(pin_b)} "
+                f"{q(route)}", 120)
+
+
+@mcp.tool()
+def capture_add_power(net: str, x_in: float, y_in: float, symbol: str = "", rotation: int = 0,
+                      schematic: str = "", page: str = "", design: str = "") -> str:
+    """Place a power / ground symbol whose connection point is at (x_in, y_in) (put it on a pin or wire end);
+    net is the global net name (VCC, +3V3, GND). symbol from capsym.olb: VCC, VCC_ARROW, VCC_BAR, VCC_CIRCLE,
+    VCC_WAVE, GND, GND_POWER, GND_SIGNAL, GND_EARTH (default: GND for nets starting with GND, else VCC_ARROW)."""
+    q = capture.tcl_quote
+    sym = symbol or ("GND" if net.upper().startswith(("GND", "VSS", "0")) else "VCC_ARROW")
+    return _run(capture.tcl_json, f"::orcadMcp::api::addPower {q(design)} {q(net)} {q(sym)} {float(x_in)} {float(y_in)} "
+                f"{int(rotation)} {q(schematic)} {q(page)}", 120)
+
+
+@mcp.tool()
+def capture_add_net_label(net: str, x_in: float, y_in: float, schematic: str = "", page: str = "",
+                          design: str = "") -> str:
+    """Name the wire passing through (x_in, y_in) (a net alias). Wires on one page with the same label are one net."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::addNetLabel {q(design)} {q(net)} {float(x_in)} {float(y_in)} "
+                f"{q(schematic)} {q(page)}", 120)
+
+
+@mcp.tool()
+def capture_delete_part(ref: str, design: str = "") -> str:
+    """Delete every placed instance with this reference (wires stay)."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::deletePart {q(design)} {q(ref)}", 120)
+
+
+@mcp.tool()
+def capture_check_design(design: str, footprint_prop: str = "PCB Footprint") -> str:
+    """Design-rule check of a saved .dsn from its flat netlist: missing footprints, unannotated references (R?),
+    unconnected pins, single-pin nets. (Capture's built-in DRC returns results only through types the Tcl API
+    does not expose.)"""
+    return _run(netlist.check, design, footprint_prop)
 
 
 # ------------------------------------------------------------------ PSpice

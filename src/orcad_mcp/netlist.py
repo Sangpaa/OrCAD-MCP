@@ -17,7 +17,7 @@ from .errors import OrcadError
 
 
 def generate(design: str, out_dir: str | None = None, footprint_prop: str = "PCB Footprint",
-             timeout: float = 600, long_names: bool = False) -> dict:
+             timeout: float = 600, long_names: bool = True) -> dict:
     dsn = Path(design).resolve()
     if dsn.suffix.lower() == ".opj":
         cands = list(dsn.parent.glob("*.dsn")) + list(dsn.parent.glob("*.DSN"))
@@ -109,3 +109,41 @@ def bom(design: str, footprint_prop: str = "PCB Footprint") -> dict:
     for i, r in enumerate(rows, 1):
         r["item"] = i
     return {"ok": True, "design": res["design"], "lines": len(rows), "parts": len(res["parts"]), "bom": rows}
+
+
+def check(design: str, footprint_prop: str = "PCB Footprint") -> dict:
+    """Design-rule check from the flat netlist (Capture's own DRC is not reachable from Tcl):
+    missing footprints, unannotated references, unconnected pins, nets with a single pin."""
+    first = generate(design, footprint_prop=footprint_prop)
+    issues: list[dict] = []
+    for e in first.get("errors", []):
+        if "ORCAP-36018" in e:
+            continue
+        m = re.search(r'missing from instance ([^:]+): ([^,]+), ([^ ]+) \(([\d.]+), ([\d.]+)\)', e)
+        if "ORCAP-36002" in e and m:
+            issues.append({"rule": "missing_footprint", "ref": m.group(1), "schematic": m.group(2),
+                           "page": m.group(3), "x_in": float(m.group(4)), "y_in": float(m.group(5))})
+        else:
+            issues.append({"rule": "netlister_error", "message": e})
+    res = first
+    if not first.get("ok"):
+        # connectivity checks still need a netlist: use a property every part has in place of the footprint
+        res = generate(design, out_dir=str(Path(tempfile.gettempdir()) / "orcad_mcp_netlist" / "_check"),
+                       footprint_prop="Value")
+    if res.get("ok"):
+        for ref in res["parts"]:
+            if "?" in ref:
+                issues.append({"rule": "unannotated", "ref": ref})
+        for net, pins in res["nets"].items():
+            if net.upper() == "NC":
+                for p in pins:
+                    issues.append({"rule": "unconnected_pin", "pin": p})
+            elif len(pins) == 1:
+                issues.append({"rule": "single_pin_net", "net": net, "pin": pins[0]})
+    counts: dict[str, int] = {}
+    for i in issues:
+        counts[i["rule"]] = counts.get(i["rule"], 0) + 1
+    return {"ok": bool(res.get("ok")), "design": first.get("design"), "parts": res.get("part_count"),
+            "nets": res.get("net_count"), "counts": counts, "issues": issues[:500],
+            "warnings": first.get("warnings", [])[:50],
+            "note": "unconnected_pin lists pins pstswp put on its NC net; pins marked no-connect on purpose appear too."}
