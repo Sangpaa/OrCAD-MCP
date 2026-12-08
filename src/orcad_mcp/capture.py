@@ -140,57 +140,119 @@ def capture_pid() -> int | None:
 
 
 # ---------------------------------------------------------------- launch
-def quit(save: bool = False, discard: bool = False, timeout: float = 30.0) -> dict:
+def _frame(pid: int) -> dict | None:
+    f = [w for w in winutil.windows(pid) if w["class"] == "OrCaptureFrame"]
+    return f[0] if f else None
+
+
+def quit(save: bool = False, discard: bool = False, timeout: float = 60.0) -> dict:
     """Close Capture so it can be started again (e.g. to reload a design from disk).
 
-    The active design is saved first with save=True; with unsaved changes and neither save nor discard it refuses.
-    A normal close (WM_CLOSE, save prompts answered) is tried first. The Cadence Login window, when open, keeps
-    the main window disabled and ignores close requests, so after the timeout the process is terminated; the
-    next capture_launch answers the recovery prompts this causes."""
+    save=True saves the active design first; unsaved changes without save or discard are refused. A Cadence Login
+    window (Capture started without automation mode) is closed through Capture's own Tcl first, since it disables
+    the main window. Then the main window is closed normally and save prompts are answered. Only if Capture is
+    still running after timeout is it terminated (the next capture_launch then answers the recovery prompts)."""
+    import win32con
+    import win32gui
+
     pid = capture_pid()
     if not pid:
         return {"ok": True, "note": "Capture was not running"}
-    saved = None
+    steps: list[str] = []
     try:
         st = tcl_json("::orcadMcp::api::modifiedState", 20)
     except OrcadError:
         st = None
-    if save:
-        saved = tcl_json("::orcadMcp::api::saveDesign {}", 120) if st and st.get("active") else None
+    saved = None
+    if save and st and st.get("active"):
+        saved = tcl_json("::orcadMcp::api::saveDesign {}", 120)
+        steps.append("saved active design")
     elif st and st.get("modified") and not discard:
         raise OrcadError("the active design has unsaved changes: pass save=True or discard=True")
-    import win32con
-    import win32gui
-
-    frames = [w for w in winutil.windows(pid) if w["class"] == "OrCaptureFrame"]
-    if frames and frames[0]["enabled"]:
-        win32gui.PostMessage(frames[0]["hwnd"], win32con.WM_CLOSE, 0, 0)
-    answered = []
-    t0 = time.time()
-    while time.time() - t0 < timeout:
+    if any(w["title"] == "Cadence Login" for w in winutil.windows(pid)):
+        try:
+            tcl("catch {::orPrm::DestroyWidget $::orcad::capCadenceLoginUI::id}", 15)
+            steps.append("closed Cadence Login")
+        except OrcadError:
+            pass
         time.sleep(1)
+    t0 = time.time()
+    posted = False
+    while time.time() - t0 < timeout:
         if not winutil.pid_alive(pid):
-            return {"ok": True, "how": "closed", "saved": saved, "answered": answered}
+            (cadence.state_dir() / "capture_session.json").unlink(missing_ok=True)
+            return {"ok": True, "how": "closed", "seconds": round(time.time() - t0), "saved": saved, "steps": steps}
+        fr = _frame(pid)
+        if fr and fr["enabled"] and not posted:
+            win32gui.PostMessage(fr["hwnd"], win32con.WM_CLOSE, 0, 0)
+            posted = True
+            steps.append("WM_CLOSE")
         for d in winutil.dialogs(pid):
             btns = d.get("buttons") or []
             texts = " ".join(d.get("texts") or [])
-            if "save" in texts.lower() or "Save" in (d.get("title") or ""):
+            if "save" in texts.lower() or "save" in (d.get("title") or "").lower():
                 for b in (("Yes to All", "Yes") if save else ("No to All", "No")):
                     if b in btns:
                         winutil.click(pid, b, d.get("title") or None)
-                        answered.append(b)
+                        steps.append(f"{d.get('title') or '(untitled)'} -> {b}")
                         break
-        if not frames or not frames[0]["enabled"]:
-            break  # a modal window (Cadence Login) blocks the normal close
+        time.sleep(1)
     subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
     for _ in range(20):
         if not winutil.pid_alive(pid):
             break
         time.sleep(0.5)
-    sess = cadence.state_dir() / "capture_session.json"
-    sess.unlink(missing_ok=True)
-    return {"ok": not winutil.pid_alive(pid), "how": "terminated", "saved": saved, "answered": answered,
-            "note": "the next capture_launch answers Capture's crash-recovery prompts"}
+    (cadence.state_dir() / "capture_session.json").unlink(missing_ok=True)
+    left = [w["title"] for w in winutil.windows(pid)] if winutil.pid_alive(pid) else []
+    return {"ok": not winutil.pid_alive(pid), "how": "terminated", "saved": saved, "steps": steps,
+            "note": f"did not close within {timeout:.0f} s (windows: {left}); the next capture_launch answers the "
+                    "recovery prompts"}
+
+
+def close_design(save: bool = False, discard: bool = False, timeout: float = 30.0) -> dict:
+    """Close the active project, leaving Capture running. CloseProject applies to the focused window (it errored
+    with the Session Log focused, and once made Capture exit when run inside the bridge call), so this runs
+    capClosePM on the active project document from Capture's event loop, after the bridge call has returned."""
+    st = tcl_json("::orcadMcp::api::modifiedState", 20)
+    if not st.get("active"):
+        return {"ok": True, "note": "no project was open"}
+    saved = None
+    if save:
+        saved = tcl_json("::orcadMcp::api::saveDesign {}", 120)
+    elif st.get("modified") and not discard:
+        raise OrcadError("the active design has unsaved changes: pass save=True or discard=True")
+    tcl("set ::orcadMcp::closeRes {}; after 200 {set ::orcadMcp::closeRes [list [catch {capClosePM [capGetActivePMDoc]} e] $e]}", 15)
+    pid = capture_pid()
+    t0 = time.time()
+    answered = []
+    while time.time() - t0 < timeout:
+        time.sleep(0.5)
+        for d in winutil.dialogs(pid) if pid else []:
+            btns = d.get("buttons") or []
+            if "save" in " ".join(d.get("texts") or []).lower():
+                for b in (("Yes to All", "Yes") if save else ("No to All", "No")):
+                    if b in btns:
+                        winutil.click(pid, b, d.get("title") or None)
+                        answered.append(b)
+                        break
+        try:
+            res = tcl("set ::orcadMcp::closeRes", 5)
+        except OrcadError:
+            continue
+        if res:
+            code, _, msg = res.partition(" ")
+            now = tcl_json("::orcadMcp::api::modifiedState", 20)
+            if code == "0" and not now.get("active"):
+                return {"ok": True, "closed": st.get("name"), "saved": saved, "answered": answered}
+            raise OrcadError(f"closing the project failed: {msg or 'project still open'}")
+    raise OrcadError(f"the project did not close within {timeout:.0f} s")
+
+
+def active_design_path() -> str:
+    st = tcl_json("::orcadMcp::api::modifiedState", 20)
+    if not st.get("active"):
+        raise OrcadError("no active design in Capture: pass design=<path to .dsn>")
+    return st["name"]
 
 
 def _recovery_dialog(pid: int) -> tuple[str, str] | None:
@@ -204,8 +266,15 @@ def _recovery_dialog(pid: int) -> tuple[str, str] | None:
     return None
 
 
-def launch(design: str | None = None, wait_s: float = 300.0, recover: bool = True) -> dict:
+AUTOMATION_ENV = {"ENABLE_CAPTURE_AUTOMATION": "TRUE"}
+
+
+def launch(design: str | None = None, wait_s: float = 300.0, recover: bool = True, automation: bool = True) -> dict:
     """Start Capture (optionally opening a .opj/.dsn) and wait for the bridge to answer.
+
+    automation sets ENABLE_CAPTURE_AUTOMATION=TRUE, Cadence's own switch for scripted runs: Capture's scripts
+    then skip the Cadence Login window (a modal web dialog that blocks closing Capture), the start page and the
+    live-BOM generation on save.
 
     After a crash or kill Capture asks "did not launch properly ... Yes/No" and then shows a crash report and
     exits; with recover=True those are answered (No, Close) and Capture is started once more."""
@@ -219,7 +288,7 @@ def launch(design: str | None = None, wait_s: float = 300.0, recover: bool = Tru
     for attempt in range(3):
         if sess.exists():
             sess.unlink()
-        cadence.spawn(args, str(exe.parent))
+        cadence.spawn(args, str(exe.parent), AUTOMATION_ENV if automation else None)
         started = time.time()
         while time.time() - t0 < wait_s:
             time.sleep(3)

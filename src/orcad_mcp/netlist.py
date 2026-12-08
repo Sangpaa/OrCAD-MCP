@@ -147,3 +147,15 @@ def check(design: str, footprint_prop: str = "PCB Footprint") -> dict:
             "nets": res.get("net_count"), "counts": counts, "issues": issues[:500],
             "warnings": first.get("warnings", [])[:50],
             "note": "unconnected_pin lists pins pstswp put on its NC net; pins marked no-connect on purpose appear too."}
+
+
+def connectivity(design: str) -> dict:
+    """Nets of the design as saved on disk (pstswp, well under a second). When parts lack footprints the netlist is
+    made with Value in place of the footprint, which does not change connectivity."""
+    res = generate(design)
+    if not res.get("ok"):
+        alt = generate(design, out_dir=str(Path(tempfile.gettempdir()) / "orcad_mcp_netlist" / "_nets"),
+                       footprint_prop="Value")
+        if alt.get("ok"):
+            return alt
+    return res

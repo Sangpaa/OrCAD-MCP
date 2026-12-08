@@ -563,9 +563,11 @@ proc ::orcadMcp::api::deletePart {path ref} {
 # Give every part occurrence a unique reference: occurrences of one instance in a schematic used several times
 # share the instance's reference (pstswp: "Duplicate Reference Designator"); unannotated ones end in '?'.
 # Single-section parts only (R12, C3): multi-section packages (U2A/U2B) are left alone and reported.
-proc ::orcadMcp::api::annotate {path dryRun} {
+proc ::orcadMcp::api::annotate {path dryRun {refresh 1}} {
     set st [DboState]
     set d [design $path]
+    set refreshed ""
+    if {$refresh && !$dryRun} { set refreshed [refreshOccurrences $path] }
     set occs {}
     foreach o [occList [$d GetRootOccurrence $st]] {
         set v [occProp $o Value]
@@ -591,7 +593,8 @@ proc ::orcadMcp::api::annotate {path dryRun} {
         lappend changes [jo path [js $p] old [js $ref] new [js $new]]
     }
     if {!$dryRun && [llength $changes]} { catch {$d MarkModified [$d GetRootOccurrence $st]} }
-    jo changes [ja $changes] skipped_multi_section [ja $skipped] applied [jbool [expr {!$dryRun}]] saved false
+    if {$refreshed eq ""} { set refreshed null }
+    jo changes [ja $changes] skipped_multi_section [ja $skipped] applied [jbool [expr {!$dryRun}]] occurrences $refreshed saved false
 }
 
 # ---- route checks: in Capture a wire connects every pin hotspot and wire end lying on it (crossings do not)
@@ -682,4 +685,75 @@ proc ::orcadMcp::api::modifiedState {} {
     set m 0
     catch { set m [$d IsModified] }
     jo active true modified [jbool $m] name [js [getName $d]]
+}
+
+# Build hierarchy occurrences for instances added since the design was loaded, without reloading Capture.
+# ExpandOccurrences rebuilds a block's occurrences from its schematic, which resets the references, sections and
+# occurrence-level properties of every later use of that schematic (halfadd_B: U1C became U1B); so everything is
+# recorded per occurrence (path + part instance id) first and put back afterwards.
+# Occurrences keyed by the path of their block plus their part instance id: path names contain references
+# (halfadd_B/R1), which are what the expansion resets, so they cannot serve as keys.
+proc ::orcadMcp::api::occKeyed {occ parent} {
+    set st [DboState]
+    set out {}
+    if {$occ eq "NULL" || $occ eq ""} { return {} }
+    set it [$occ NewChildrenIter $st $::IterDefs_INSTS]
+    set c [$it NextOccurrence $st]
+    while {$c ne "NULL"} {
+        set c [DboOccurrenceToDboInstOccurrence $c]
+        set id ""; catch { set id [$c GetPartInstId $st] }
+        set pn [cstr]; $c GetPathName $pn
+        if {[$c IsPrimitive $st]} {
+            lappend out "$parent|$id" $c
+        } else {
+            lappend out "[str $pn]|block" $c
+            lappend out {*}[occKeyed $c [str $pn]]
+        }
+        set c [$it NextOccurrence $st]
+    }
+    delete_DboOccurrenceChildrenIter $it
+    return $out
+}
+proc ::orcadMcp::api::refreshOccurrences {path} {
+    set st [DboState]
+    set d [design $path]
+    set root [$d GetRootOccurrence $st]
+    set skip {Name Reference {Part Reference} Designator Graphic {Location X-Coordinate} {Location Y-Coordinate}
+              {Source Library} {Source Part} {Source Package} Primitive {Power Pins Visible} Implementation
+              {Implementation Path} {Implementation Type} ID}
+    set before [dict create]
+    foreach {k o} [occKeyed $root ""] {
+        set des [cstr]; catch { $o GetDesignator $des }
+        dict set before $k [list [occPkgRef $o] [str $des] [effProps $o]]
+    }
+    set it [$root NewChildrenIter $st $::IterDefs_INSTS]
+    set c [$it NextOccurrence $st]
+    set blocks {}
+    while {$c ne "NULL"} {
+        set io [DboOccurrenceToDboInstOccurrence $c]
+        if {![$io IsPrimitive $st]} { lappend blocks $io }
+        set c [$it NextOccurrence $st]
+    }
+    delete_DboOccurrenceChildrenIter $it
+    foreach io $blocks { $io ExpandOccurrences 1 }
+    set restored 0; set new {}
+    foreach {k o} [occKeyed $root ""] {
+        if {![dict exists $before $k]} { set pn [cstr]; $o GetPathName $pn; lappend new [js [str $pn]]; continue }
+        lassign [dict get $before $k] pref des props
+        set fix 0
+        if {[occPkgRef $o] ne $pref} { $o SetReference [DboTclHelper_sMakeCString $pref]; set fix 1 }
+        set cd [cstr]; catch { $o GetDesignator $cd }
+        if {$des ne "" && [str $cd] ne $des} { $o SetDesignator [DboTclHelper_sMakeCString $des]; set fix 1 }
+        set now [effProps $o]
+        foreach {n v} $props {
+            if {$n in $skip} continue
+            set i [lsearch -exact $now $n]
+            if {$i >= 0 && $i % 2 == 0 && [lindex $now [expr {$i+1}]] eq $v} continue
+            $o SetEffectivePropStringValue [DboTclHelper_sMakeCString $n] [DboTclHelper_sMakeCString $v]
+            set fix 1
+        }
+        incr restored $fix
+    }
+    catch {$d MarkModified}
+    jo blocks [llength $blocks] restored $restored new_occurrences [ja $new]
 }

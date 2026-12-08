@@ -3,6 +3,7 @@
 import argparse
 import functools
 import json
+import re
 import sys
 from importlib import resources
 
@@ -17,15 +18,17 @@ INSTRUCTIONS = """Drives Cadence OrCAD 25.1 on this PC.
 Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge that Capture loads at startup.
 - First use: orcad_install_bridges, then capture_launch (licence checkout takes 1-3 minutes; it answers the
   post-crash prompts itself). Capture keeps running after this server stops.
-- Read: capture_design_info, capture_list_parts, capture_list_nets (per schematic), capture_list_occurrences
+- Read: capture_design_info, capture_list_parts, capture_list_nets (nets of the saved file), capture_list_occurrences
   (flattened hierarchy) - active design, or design=<path to .dsn>.
-- Edit: capture_set_part_property (instances and hierarchy occurrences), then capture_save_design.
+- Edit: capture_set_part_property (instances and hierarchy occurrences). Every editing tool saves the design
+  afterwards (save=False to batch several edits, then capture_save_design), so Capture is never left holding
+  unsaved work and capture_quit closes it without prompts.
 - Netlist / BOM: capture_netlist and capture_bom run pstswp on the SAVED .dsn (no Capture needed): flat nets with
   pin numbers, and a grouped BOM. Every part needs a PCB Footprint.
 - Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
 - Draw: capture_list_library_parts -> capture_place_part (returns pin coordinates) -> capture_connect_pins /
-  capture_add_wire, capture_add_power, capture_add_net_label, capture_delete_part -> capture_save_design ->
-  capture_netlist or capture_check_design to confirm the connections. These edit the database; an open page
+  capture_add_wire, capture_add_power, capture_add_net_label, capture_delete_part -> capture_part_pins /
+  capture_list_nets / capture_check_design to confirm the connections. These edit the database; an open page
   window may not show the change until it is reopened.
 - Avoid through capture_tcl: SelectPMItem + OPage (followed by Capture crashes), DboTclBom_GetBOMJSON and
   CloseProject (each made Capture exit once), page UpdatePageState / pin GetWire (one crash), and continue/break
@@ -33,8 +36,8 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
 - design=<path to .dsn> opens a design in the database session without a GUI window. Use it when opening in
   the GUI crashes Capture (the lowpass.opj sample did, in constraint-manager code); reading, placing, property edits, save and BOM were
   tested so.
-- Hierarchy: parts placed in a schematic used several times share one reference until annotated; save, restart
-  Capture (capture_quit, capture_launch) so it builds their occurrences, then capture_annotate and save.
+- Hierarchy: parts placed in a schematic used several times share one reference until capture_annotate,
+  which builds their occurrences and numbers them (no restart needed).
 - A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
 
 PSpice: pspice_simulate runs psp_cmd on netlist text or a .cir (each run checks out a licence, ~100 s here);
@@ -112,20 +115,27 @@ def orcad_uninstall_bridges() -> str:
 
 # ------------------------------------------------------------------ Capture
 @mcp.tool()
-def capture_launch(design: str = "", wait_s: int = 300, recover: bool = True) -> str:
+def capture_launch(design: str = "", wait_s: int = 300, recover: bool = True, automation: bool = True) -> str:
     """Start Capture (optionally opening a .opj/.dsn) and wait until its bridge answers (1-3 min: licence checkout).
     Capture runs independently of this server. With recover, the prompts Capture shows after a crash
     ("did not launch properly" -> No, crash report -> Close, then it exits) are answered and Capture is started
-    again. Other dialogs (licence choice, ...) stop the wait and are listed."""
-    return _run(capture.launch, design or None, wait_s, recover)
+    again. Other dialogs (licence choice, ...) stop the wait and are listed. automation sets Cadence's
+    ENABLE_CAPTURE_AUTOMATION: no Cadence Login window, start page or live BOM on save."""
+    return _run(capture.launch, design or None, wait_s, recover, automation)
 
 
 @mcp.tool()
 def capture_quit(save: bool = False, discard: bool = False) -> str:
-    """Close Capture: save=True saves the active design first; unsaved changes without save or discard are
-    refused. Tries a normal close, and terminates Capture when the Cadence Login window blocks it. Use with
-    capture_launch to make Capture reload a design from disk (needed before capture_annotate in hierarchies)."""
+    """Close Capture normally (about 3 s): save=True saves the active design first; unsaved changes without save
+    or discard are refused. Terminates it only if it does not close."""
     return _run(capture.quit, save, discard)
+
+
+@mcp.tool()
+def capture_close_design(save: bool = False, discard: bool = False) -> str:
+    """Close the active project and keep Capture running (then capture_open_design another, or the same one to
+    reload it from disk). save=True saves first; unsaved changes without save or discard are refused."""
+    return _run(capture.close_design, save, discard)
 
 
 @mcp.tool()
@@ -178,19 +188,32 @@ def capture_list_parts(design: str = "", with_properties: bool = False, with_pin
 
 
 @mcp.tool()
-def capture_list_nets(design: str = "") -> str:
-    """Schematic-level connectivity: each net (per schematic) with its pins (REF.PIN), plus unconnected pins."""
-    return _run(capture.tcl_json, f"::orcadMcp::api::listNets {capture.tcl_quote(design)}", 120)
+def capture_list_nets(design: str = "", source: str = "saved") -> str:
+    """Connectivity: each net with its pins (REF.PIN) plus unconnected pins. source="saved" reads the design file
+    through the netlister (flat, hierarchy expanded, current after any edit tool since they save); "memory" asks
+    Capture per schematic, which misses wires drawn since the design was loaded."""
+    if source != "saved":
+        return _run(capture.tcl_json, f"::orcadMcp::api::listNets {capture.tcl_quote(design)}", 120)
+
+    def f():
+        res, _ = _saved_nets(design)
+        nets = [{"name": n, "pins": p} for n, p in res["nets"].items() if n.upper() != "NC"]
+        unsaved = None
+        if not design:
+            unsaved = capture.tcl_json("::orcadMcp::api::modifiedState", 20).get("modified")
+        return {"source": "saved file", "design": res.get("design"), "unsaved_changes_in_capture": unsaved,
+                "nets": nets, "unconnected": res["nets"].get("NC", [])}
+    return _run(f)
 
 
 @mcp.tool()
-def capture_set_part_property(ref: str, name: str, value: str, design: str = "") -> str:
+def capture_set_part_property(ref: str, name: str, value: str, design: str = "", save: bool = True) -> str:
     """Set a property (e.g. 'PCB Footprint', 'Value') on the part(s) with reference ref, on both the schematic
     instances and their hierarchy occurrences. ref may be a package (U2), an instance reference, or one occurrence
     (U4A: only that occurrence). The netlist reads occurrence values, so in a hierarchical design setting only the
-    instance is not enough. Not saved until capture_save_design."""
+    instance is not enough. Saved to disk unless save=False."""
     q = capture.tcl_quote
-    return _run(capture.tcl_json, f"::orcadMcp::api::setPartProperty {q(design)} {q(ref)} {q(name)} {q(value)}", 60)
+    return _run(_edit, f"::orcadMcp::api::setPartProperty {q(design)} {q(ref)} {q(name)} {q(value)}", 60, design, save)
 
 
 @mcp.tool()
@@ -270,6 +293,24 @@ def capture_list_library_parts(library: str, pattern: str = "*") -> str:
     return _run(capture.tcl_json, f"::orcadMcp::api::libParts {q(library)} {q(pattern)}", 120)
 
 
+def _edit(script: str, timeout: float, design: str, save: bool):
+    """Run an editing command, then save the design so the file on disk, the netlist and Capture agree (an
+    unsaved design leaves save prompts behind and is lost if Capture is terminated)."""
+    res = capture.tcl_json(script, timeout)
+    if save and isinstance(res, dict):
+        res["saved"] = bool(capture.tcl_json(f"::orcadMcp::api::saveDesign {capture.tcl_quote(design)}", 120).get("saved"))
+    return res
+
+
+def _saved_nets(design: str) -> tuple[dict, dict]:
+    """(net -> pins, pin -> net) of the design as saved, plus whether Capture holds unsaved changes."""
+    path = design or capture.active_design_path()
+    res = netlist.connectivity(path)
+    if not res.get("ok"):
+        raise OrcadError("netlisting the saved design failed: " + "; ".join(res.get("errors", [])[:5]))
+    return res, {p: n for n, pins in res["nets"].items() for p in pins}
+
+
 def _tcl_list(items) -> str:
     return "[list " + " ".join(capture.tcl_quote(i) for i in items) + "]"
 
@@ -277,29 +318,41 @@ def _tcl_list(items) -> str:
 @mcp.tool()
 def capture_place_part(library: str, part: str, x_in: float, y_in: float, ref: str = "", rotation: int = 0,
                        mirror: bool = False, unit: int = 0, properties: dict[str, str] | None = None,
-                       schematic: str = "", page: str = "", design: str = "") -> str:
+                       schematic: str = "", page: str = "", design: str = "", save: bool = True) -> str:
     """Place a library part on a schematic page (database edit, no GUI): part is the package name ('R', '74LS08')
     or a view ('R.Normal'); x_in/y_in in inches from the page origin (top-left, y down); rotation 0/90/180/270;
     unit = section index for multi-part packages (0 = A). properties e.g. {"Value": "10k", "PCB Footprint": "0603"}.
     Returns the pins with their coordinates (wire to those). schematic/page are needed when the design has several.
-    An open page window may not show it until reopened. Not on disk until capture_save_design."""
+    An open page window may not show it until reopened. Saved to disk unless save=False."""
     q = capture.tcl_quote
     props = [x for kv in (properties or {}).items() for x in kv]
-    return _run(capture.tcl_json, f"::orcadMcp::api::placePart {q(design)} {q(library)} {q(part)} {q(ref)} {float(x_in)} "
-                f"{float(y_in)} {int(rotation)} {1 if mirror else 0} {int(unit)} {q(schematic)} {q(page)} {_tcl_list(props)}", 120)
+    return _run(_edit, f"::orcadMcp::api::placePart {q(design)} {q(library)} {q(part)} {q(ref)} {float(x_in)} "
+                f"{float(y_in)} {int(rotation)} {1 if mirror else 0} {int(unit)} {q(schematic)} {q(page)} {_tcl_list(props)}", 120, design, save)
 
 
 @mcp.tool()
-def capture_part_pins(ref: str, design: str = "") -> str:
-    """Pins of a part (every section): number, name, net, and connection point in inches. net is Capture's
-    in-memory net: new wires show there only after Capture reloads the design (capture_netlist reads the saved file)."""
+def capture_part_pins(ref: str, design: str = "", net_source: str = "saved") -> str:
+    """Pins of a part (every section): number, name, net, and connection point in inches. net_source="saved"
+    takes nets from the design file (current after any edit tool, which saves); "memory" asks Capture, whose
+    in-memory nets miss wires drawn since the design was loaded."""
     q = capture.tcl_quote
-    return _run(capture.tcl_json, f"::orcadMcp::api::partPins {q(design)} {q(ref)}", 60)
+
+    def f():
+        secs = capture.tcl_json(f"::orcadMcp::api::partPins {q(design)} {q(ref)}", 60)
+        if net_source != "saved":
+            return secs
+        res, pin_net = _saved_nets(design)
+        for s in secs:
+            cands = [s.get("ref", ""), s.get("part_reference", ""), re.sub(r"[A-Z]$", "", s.get("ref", ""))]
+            for p in s.get("pins", []):
+                p["net"] = next((pin_net[f"{c}.{p['number']}"] for c in cands if f"{c}.{p['number']}" in pin_net), "")
+        return secs
+    return _run(f)
 
 
 @mcp.tool()
 def capture_add_wire(points: list[list[float]], allow_touching: bool = False, schematic: str = "", page: str = "",
-                     design: str = "") -> str:
+                     design: str = "", save: bool = True) -> str:
     """Draw a wire through points [[x,y], ...] in inches (page origin top-left, y down; page size in
     capture_design_info); each segment horizontal or vertical. Capture joins into the net every pin connection
     point (capture_part_pins) or wire end lying anywhere on the wire, and an end landing on another wire's middle
@@ -307,56 +360,56 @@ def capture_add_wire(points: list[list[float]], allow_touching: bool = False, sc
     at its two ends, unless allow_touching."""
     q = capture.tcl_quote
     flat = [float(c) for p in points for c in p]
-    return _run(capture.tcl_json, f"::orcadMcp::api::addWire {q(design)} {_tcl_list(flat)} {q(schematic)} {q(page)} "
-                f"{{}} {1 if allow_touching else 0}", 120)
+    return _run(_edit, f"::orcadMcp::api::addWire {q(design)} {_tcl_list(flat)} {q(schematic)} {q(page)} "
+                f"{{}} {1 if allow_touching else 0}", 120, design, save)
 
 
 @mcp.tool()
 def capture_connect_pins(ref_a: str, pin_a: str, ref_b: str, pin_b: str, route: str = "horizontal_first",
-                         design: str = "") -> str:
+                         design: str = "", save: bool = True) -> str:
     """Wire pin_a of ref_a to pin_b of ref_b (pin number or name) on the same page. Tries a straight, L
     (route: horizontal_first | vertical_first first) and Z routes and uses the first that touches no other pin,
     power symbol or wire (touching would join them to the net); errors if none is clean."""
     q = capture.tcl_quote
-    return _run(capture.tcl_json, f"::orcadMcp::api::connectPins {q(design)} {q(ref_a)} {q(pin_a)} {q(ref_b)} {q(pin_b)} "
-                f"{q(route)}", 120)
+    return _run(_edit, f"::orcadMcp::api::connectPins {q(design)} {q(ref_a)} {q(pin_a)} {q(ref_b)} {q(pin_b)} "
+                f"{q(route)}", 120, design, save)
 
 
 @mcp.tool()
 def capture_add_power(net: str, x_in: float, y_in: float, symbol: str = "", rotation: int = 0,
-                      schematic: str = "", page: str = "", design: str = "") -> str:
+                      schematic: str = "", page: str = "", design: str = "", save: bool = True) -> str:
     """Place a power / ground symbol whose connection point is at (x_in, y_in) (put it on a pin or wire end);
     net is the global net name (VCC, +3V3, GND). symbol from capsym.olb: VCC, VCC_ARROW, VCC_BAR, VCC_CIRCLE,
     VCC_WAVE, GND, GND_POWER, GND_SIGNAL, GND_EARTH (default: GND for nets starting with GND, else VCC_ARROW)."""
     q = capture.tcl_quote
     sym = symbol or ("GND" if net.upper().startswith(("GND", "VSS", "0")) else "VCC_ARROW")
-    return _run(capture.tcl_json, f"::orcadMcp::api::addPower {q(design)} {q(net)} {q(sym)} {float(x_in)} {float(y_in)} "
-                f"{int(rotation)} {q(schematic)} {q(page)}", 120)
+    return _run(_edit, f"::orcadMcp::api::addPower {q(design)} {q(net)} {q(sym)} {float(x_in)} {float(y_in)} "
+                f"{int(rotation)} {q(schematic)} {q(page)}", 120, design, save)
 
 
 @mcp.tool()
 def capture_add_net_label(net: str, x_in: float, y_in: float, schematic: str = "", page: str = "",
-                          design: str = "") -> str:
+                          design: str = "", save: bool = True) -> str:
     """Name the wire passing through (x_in, y_in) (a net alias). Wires on one page with the same label are one net."""
     q = capture.tcl_quote
-    return _run(capture.tcl_json, f"::orcadMcp::api::addNetLabel {q(design)} {q(net)} {float(x_in)} {float(y_in)} "
-                f"{q(schematic)} {q(page)}", 120)
+    return _run(_edit, f"::orcadMcp::api::addNetLabel {q(design)} {q(net)} {float(x_in)} {float(y_in)} "
+                f"{q(schematic)} {q(page)}", 120, design, save)
 
 
 @mcp.tool()
-def capture_delete_part(ref: str, design: str = "") -> str:
+def capture_delete_part(ref: str, design: str = "", save: bool = True) -> str:
     """Delete every placed instance with this reference (wires stay)."""
     q = capture.tcl_quote
-    return _run(capture.tcl_json, f"::orcadMcp::api::deletePart {q(design)} {q(ref)}", 120)
+    return _run(_edit, f"::orcadMcp::api::deletePart {q(design)} {q(ref)}", 120, design, save)
 
 
 @mcp.tool()
-def capture_annotate(dry_run: bool = False, design: str = "") -> str:
-    """Give part occurrences unique references: parts placed in a schematic that is used several times share one
-    reference until annotated (pstswp: Duplicate Reference Designator), and new parts may be 'R?'. New parts only
-    get hierarchy occurrences after Capture reloads the design (save, then capture_launch again). Single-section
-    parts only. Then capture_save_design."""
-    return _run(capture.tcl_json, f"::orcadMcp::api::annotate {capture.tcl_quote(design)} {1 if dry_run else 0}", 120)
+def capture_annotate(dry_run: bool = False, design: str = "", save: bool = True) -> str:
+    """Give part occurrences unique references. Parts placed in a schematic used several times first get their
+    hierarchy occurrences built (existing references, sections and occurrence properties are kept), then every
+    duplicate or 'R?' occurrence gets the next free number. Single-section parts only (multi-section ones are
+    reported). Saved unless save=False or dry_run."""
+    return _run(_edit, f"::orcadMcp::api::annotate {capture.tcl_quote(design)} {1 if dry_run else 0}", 120, design, save and not dry_run)
 
 
 @mcp.tool()

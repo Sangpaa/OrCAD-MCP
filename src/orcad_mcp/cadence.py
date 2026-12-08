@@ -39,23 +39,25 @@ def tool(name: str) -> Path:
     return p
 
 
-def spawn(args: list[str], cwd: str) -> int:
+def spawn(args: list[str], cwd: str, extra_env: dict | None = None) -> int:
     """Start a GUI app so it outlives this server and its client. Started as a child of the server, PCB Editor
     exited when the MCP client shut the server down (the client also puts servers in a kill-on-close Windows job),
     taking unsaved work with it. Win32_Process.Create (WMI) starts it with no tie to this process tree; plain
     Popen is the fallback when WMI is unavailable."""
     import subprocess
 
+    e = env()
+    e.update(extra_env or {})
     try:
-        return _wmi_create(args, cwd)
+        return _wmi_create(args, cwd, e)
     except Exception:
         flags = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         p = subprocess.Popen(args, cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, env=env(), creationflags=flags)
+                             stderr=subprocess.DEVNULL, env=e, creationflags=flags)
         return p.pid
 
 
-def _wmi_create(args: list[str], cwd: str) -> int:
+def _wmi_create(args: list[str], cwd: str, e: dict) -> int:
     import subprocess
 
     import pythoncom
@@ -65,7 +67,7 @@ def _wmi_create(args: list[str], cwd: str) -> int:
     try:
         wmi = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
         startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()
-        startup.EnvironmentVariables = [f"{k}={v}" for k, v in env().items()]
+        startup.EnvironmentVariables = [f"{k}={v}" for k, v in e.items()]
         startup.ShowWindow = 1
         proc = wmi.Get("Win32_Process")
         inp = proc.Methods_("Create").InParameters.SpawnInstance_()
