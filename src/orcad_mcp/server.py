@@ -31,9 +31,10 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
   CloseProject (each made Capture exit once), page UpdatePageState / pin GetWire (one crash), and continue/break
   inside your own Dbo iterator loops without advancing the iterator (Capture hangs).
 - design=<path to .dsn> opens a design in the database session without a GUI window. Use it when opening in
-  the GUI crashes Capture (the lowpass.opj sample did, in constraint-manager code); all read/edit/save tools work so.
+  the GUI crashes Capture (the lowpass.opj sample did, in constraint-manager code); reading, placing, property edits, save and BOM were
+  tested so.
 - Hierarchy: parts placed in a schematic used several times share one reference until annotated; save, restart
-  Capture (capture_launch) so it builds their occurrences, then capture_annotate and save.
+  Capture (capture_quit, capture_launch) so it builds their occurrences, then capture_annotate and save.
 - A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
 
 PSpice: pspice_simulate runs psp_cmd on netlist text or a .cir (each run checks out a licence, ~100 s here);
@@ -117,6 +118,14 @@ def capture_launch(design: str = "", wait_s: int = 300, recover: bool = True) ->
     ("did not launch properly" -> No, crash report -> Close, then it exits) are answered and Capture is started
     again. Other dialogs (licence choice, ...) stop the wait and are listed."""
     return _run(capture.launch, design or None, wait_s, recover)
+
+
+@mcp.tool()
+def capture_quit(save: bool = False, discard: bool = False) -> str:
+    """Close Capture: save=True saves the active design first; unsaved changes without save or discard are
+    refused. Tries a normal close, and terminates Capture when the Cadence Login window blocks it. Use with
+    capture_launch to make Capture reload a design from disk (needed before capture_annotate in hierarchies)."""
+    return _run(capture.quit, save, discard)
 
 
 @mcp.tool()
@@ -282,26 +291,32 @@ def capture_place_part(library: str, part: str, x_in: float, y_in: float, ref: s
 
 @mcp.tool()
 def capture_part_pins(ref: str, design: str = "") -> str:
-    """Pins of a part (every section): number, name, net, and connection point in inches."""
+    """Pins of a part (every section): number, name, net, and connection point in inches. net is Capture's
+    in-memory net: new wires show there only after Capture reloads the design (capture_netlist reads the saved file)."""
     q = capture.tcl_quote
     return _run(capture.tcl_json, f"::orcadMcp::api::partPins {q(design)} {q(ref)}", 60)
 
 
 @mcp.tool()
-def capture_add_wire(points: list[list[float]], schematic: str = "", page: str = "", design: str = "") -> str:
-    """Draw a wire through points [[x,y], ...] in inches; each segment horizontal or vertical. A wire connects
-    where its END lands on a pin's connection point (see capture_part_pins) or on another wire's end."""
+def capture_add_wire(points: list[list[float]], allow_touching: bool = False, schematic: str = "", page: str = "",
+                     design: str = "") -> str:
+    """Draw a wire through points [[x,y], ...] in inches (page origin top-left, y down; page size in
+    capture_design_info); each segment horizontal or vertical. Capture joins into the net every pin connection
+    point (capture_part_pins) or wire end lying anywhere on the wire, and an end landing on another wire's middle
+    (a T); wires that merely cross do not connect. The wire is refused if it would touch anything besides the pins
+    at its two ends, unless allow_touching."""
     q = capture.tcl_quote
     flat = [float(c) for p in points for c in p]
-    return _run(capture.tcl_json, f"::orcadMcp::api::addWire {q(design)} {_tcl_list(flat)} {q(schematic)} {q(page)}", 120)
+    return _run(capture.tcl_json, f"::orcadMcp::api::addWire {q(design)} {_tcl_list(flat)} {q(schematic)} {q(page)} "
+                f"{{}} {1 if allow_touching else 0}", 120)
 
 
 @mcp.tool()
 def capture_connect_pins(ref_a: str, pin_a: str, ref_b: str, pin_b: str, route: str = "horizontal_first",
                          design: str = "") -> str:
-    """Wire pin_a of ref_a to pin_b of ref_b (pin number or name) on the same page with an L-shaped route
-    (route: horizontal_first | vertical_first). The route is not checked for crossing other pins: a wire end
-    landing on another pin connects it too. Check with capture_netlist after saving."""
+    """Wire pin_a of ref_a to pin_b of ref_b (pin number or name) on the same page. Tries a straight, L
+    (route: horizontal_first | vertical_first first) and Z routes and uses the first that touches no other pin,
+    power symbol or wire (touching would join them to the net); errors if none is clean."""
     q = capture.tcl_quote
     return _run(capture.tcl_json, f"::orcadMcp::api::connectPins {q(design)} {q(ref_a)} {q(pin_a)} {q(ref_b)} {q(pin_b)} "
                 f"{q(route)}", 120)

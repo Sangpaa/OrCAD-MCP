@@ -134,7 +134,7 @@ proc ::orcadMcp::api::designInfo {path} {
     forPages $d sch pg pgName {
         set np 0; forInsts $pg inst { incr np }
         lappend pages($sch) [jo name [js $pgName] parts $np wires [$pg GetWireCount $st] \
-            width [$pg GetPageWidth] height [$pg GetPageHeight] units_per_inch [jnum [$pg GetDocUnitsPerInch]]]
+            width_in [jnum [expr {[$pg GetPageWidth] / 1000.0}]] height_in [jnum [expr {[$pg GetPageHeight] / 1000.0}]]]
     }
     foreach s [array names pages] { lappend schs [jo name [js $s] pages [ja $pages($s)]] }
     set root ""
@@ -386,6 +386,7 @@ proc ::orcadMcp::api::placePart {path lib part ref x y rot mirror unit schName p
     set d [design $path]
     lassign [findPage $d $schName $pageName] sch pn pg
     set upi [$pg GetDocUnitsPerInch]
+    checkInPage $pg $x $y
     set l [openLib $lib]
     set pkgName [lindex [split $part .] 0]
     set view [expr {[string first . $part] >= 0 ? $part : "$part.Normal"}]
@@ -404,12 +405,24 @@ proc ::orcadMcp::api::placePart {path lib part ref x y rot mirror unit schName p
     set c [cstr]; $inst GetName $c
     jo ref [js [instRef $inst]] instance [js [str $c]] schematic [js $sch] page [js $pn] pins [pinInfo $inst $upi] saved false
 }
-proc ::orcadMcp::api::addWire {path coords schName pageName} {
+proc ::orcadMcp::api::addWire {path coords schName pageName {allowed {}} {force 0}} {
     set st [DboState]
     set d [design $path]
     lassign [findPage $d $schName $pageName] sch pn pg
     set upi [$pg GetDocUnitsPerInch]
     if {[llength $coords] < 4 || [llength $coords] % 2} { error "points must be x1 y1 x2 y2 ... (inches)" }
+    set du {}
+    foreach {x y} $coords { checkInPage $pg $x $y; lappend du [expr {int(round($x * $upi))}] [expr {int(round($y * $upi))}] }
+    if {!$force} {
+        # pins at the two ends are what the wire is for; anything else it touches would join the net
+        set ends {}
+        foreach h [pageHotspots $pg] {
+            lassign $h name hx hy
+            if {([list $hx $hy] eq [lrange $du 0 1]) || ([list $hx $hy] eq [lrange $du end-1 end])} { lappend ends $name }
+        }
+        set t [routeTouches $pg $du [concat $allowed $ends]]
+        if {[llength $t]} { error "the wire would also connect: [join $t {; }]. Route around, or pass allow_touching to connect them on purpose." }
+    }
     set segs {}
     for {set i 0} {$i + 3 < [llength $coords]} {incr i 2} {
         lassign [lrange $coords $i [expr {$i+3}]] x1 y1 x2 y2
@@ -449,21 +462,47 @@ proc ::orcadMcp::api::connectPins {path refA pinA refB pinB via} {
     set d [design $path]
     lassign [pinXY $d $refA $pinA] s1 p1 x1 y1
     lassign [pinXY $d $refB $pinB] s2 p2 x2 y2
-    if {$s1 ne $s2 || $p1 ne $p2} { error "$refA.$pinA and $refB.$pinB are on different pages: use net labels / off-page connectors" }
-    if {$x1 == $x2 || $y1 == $y2} {
-        set pts [list $x1 $y1 $x2 $y2]
-    } elseif {$via eq "vertical_first"} {
-        set pts [list $x1 $y1 $x1 $y2 $x2 $y2]
-    } else {
-        set pts [list $x1 $y1 $x2 $y1 $x2 $y2]
+    if {$s1 ne $s2 || $p1 ne $p2} { error "$refA.$pinA and $refB.$pinB are on different pages: use net labels" }
+    lassign [findPage $d $s1 $p1] sch pn pg
+    set upi [$pg GetDocUnitsPerInch]
+    # candidate routes: straight, both L shapes, and Z shapes through a free middle line
+    set cands {}
+    if {$x1 == $x2 || $y1 == $y2} { lappend cands [list $x1 $y1 $x2 $y2] }
+    set hf [list $x1 $y1 $x2 $y1 $x2 $y2]; set vf [list $x1 $y1 $x1 $y2 $x2 $y2]
+    if {$via eq "vertical_first"} { lappend cands $vf $hf } else { lappend cands $hf $vf }
+    foreach k {0.5 0.3 0.7 0.2 0.8} {
+        set mx [expr {round(($x1 + ($x2 - $x1) * $k) * 10) / 10.0}]
+        set my [expr {round(($y1 + ($y2 - $y1) * $k) * 10) / 10.0}]
+        lappend cands [list $x1 $y1 $mx $y1 $mx $y2 $x2 $y2] [list $x1 $y1 $x1 $my $x2 $my $x2 $y2]
     }
-    addWire $path $pts $s1 $p1
+    set allowed [list "$refA.$pinA" "$refB.$pinB"]
+    foreach h [pageHotspots $pg] {
+        lassign $h name hx hy
+        if {abs($hx/double($upi) - $x1) < 1e-6 && abs($hy/double($upi) - $y1) < 1e-6} { lappend allowed $name }
+        if {abs($hx/double($upi) - $x2) < 1e-6 && abs($hy/double($upi) - $y2) < 1e-6} { lappend allowed $name }
+    }
+    set why {}
+    foreach pts $cands {
+        set du {}; set ok 1
+        foreach {x y} $pts { lappend du [expr {int(round($x * $upi))}] [expr {int(round($y * $upi))}] }
+        # drop zero-length segments
+        set clean [lrange $du 0 1]
+        foreach {x y} [lrange $du 2 end] { if {[list $x $y] ne [lrange $clean end-1 end]} { lappend clean $x $y } }
+        set t [routeTouches $pg $clean $allowed]
+        if {[llength $t] == 0} {
+            set inch {}; foreach v $clean { lappend inch [expr {$v / double($upi)}] }
+            return [addWire $path $inch $s1 $p1 $allowed 1]
+        }
+        lappend why [join $t {; }]
+    }
+    error "no clean L/Z route between $refA.$pinA and $refB.$pinB (each would also connect: [lindex $why 0]). Use capture_add_wire with your own points, or net labels."
 }
 proc ::orcadMcp::api::addPower {path name symbol x y rot schName pageName} {
     set st [DboState]
     set d [design $path]
     lassign [findPage $d $schName $pageName] sch pn pg
     set upi [$pg GetDocUnitsPerInch]
+    checkInPage $pg $x $y
     set l [openLib capsym]
     set sym [DboLib_GetGlobalSymbol $l [DboTclHelper_sMakeCString $symbol] $st]
     if {$sym eq "NULL"} { error "no power symbol '$symbol' in capsym.olb (VCC, VCC_ARROW, VCC_BAR, VCC_CIRCLE, GND, GND_POWER, GND_SIGNAL, GND_EARTH ...)" }
@@ -553,4 +592,94 @@ proc ::orcadMcp::api::annotate {path dryRun} {
     }
     if {!$dryRun && [llength $changes]} { catch {$d MarkModified [$d GetRootOccurrence $st]} }
     jo changes [ja $changes] skipped_multi_section [ja $skipped] applied [jbool [expr {!$dryRun}]] saved false
+}
+
+# ---- route checks: in Capture a wire connects every pin hotspot and wire end lying on it (crossings do not)
+proc ::orcadMcp::api::pageBounds {pg} {
+    # page width/height are in mils; coordinates are in doc units (100 per inch)
+    list [expr {double([$pg GetPageWidth]) / 1000.0}] [expr {double([$pg GetPageHeight]) / 1000.0}]
+}
+proc ::orcadMcp::api::checkInPage {pg x y} {
+    lassign [pageBounds $pg] w h
+    if {$x < 0 || $y < 0 || $x > $w || $y > $h} { error "($x, $y) is outside the page (0..$w x 0..$h in)" }
+}
+proc ::orcadMcp::api::pageHotspots {pg} {
+    set st [DboState]
+    set upi [$pg GetDocUnitsPerInch]
+    set out {}
+    forInsts $pg inst {
+        set r [instRef $inst]
+        set it [$inst NewPinsIter $st]
+        set p [$it NextPin $st]
+        while {$p ne "NULL"} {
+            set a [cstr]; $p GetPinNumber $a
+            set h [$p GetOffsetHotSpot $st]
+            lappend out [list "$r.[str $a]" [DboTclHelper_sGetCPointX $h] [DboTclHelper_sGetCPointY $h]]
+            set p [$it NextPin $st]
+        }
+        delete_DboPartInstPinsIter $it
+    }
+    set it [$pg NewGlobalsIter $st]
+    set g [$it NextGlobal $st]
+    while {$g ne "NULL"} {
+        set c [cstr]; $g GetName $c; set h [$g GetOffsetHotSpot $st]
+        lappend out [list "power:[str $c]" [DboTclHelper_sGetCPointX $h] [DboTclHelper_sGetCPointY $h]]
+        set g [$it NextGlobal $st]
+    }
+    delete_DboPageGlobalsIter $it
+    return $out
+}
+proc ::orcadMcp::api::pageWires {pg} {
+    set st [DboState]
+    set out {}
+    set it [$pg NewWiresIter $st]
+    set w [$it NextWire $st]
+    while {$w ne "NULL"} {
+        set a [$w GetStartPoint $st]; set b [$w GetEndPoint $st]
+        lappend out [list [DboTclHelper_sGetCPointX $a] [DboTclHelper_sGetCPointY $a] [DboTclHelper_sGetCPointX $b] [DboTclHelper_sGetCPointY $b]]
+        set w [$it NextWire $st]
+    }
+    delete_DboPageWiresIter $it
+    return $out
+}
+proc ::orcadMcp::api::onSeg {px py x1 y1 x2 y2} {
+    expr {($x1 == $x2 && $px == $x1 && $py >= min($y1,$y2) && $py <= max($y1,$y2)) ||
+          ($y1 == $y2 && $py == $y1 && $px >= min($x1,$x2) && $px <= max($x1,$x2))}
+}
+# What a route (doc-unit points) would connect besides the allowed endpoints: pins/power on it, wire ends on it,
+# and its own ends/corners landing on existing wires.
+proc ::orcadMcp::api::routeTouches {pg pts allowed} {
+    set upi [$pg GetDocUnitsPerInch]
+    set hs [pageHotspots $pg]
+    set ws [pageWires $pg]
+    set first [lrange $pts 0 1]; set last [lrange $pts end-1 end]
+    set touches {}
+    for {set i 0} {$i + 3 < [llength $pts]} {incr i 2} {
+        lassign [lrange $pts $i [expr {$i+3}]] x1 y1 x2 y2
+        foreach h $hs {
+            lassign $h name hx hy
+            if {[lsearch -exact $allowed $name] >= 0} continue
+            if {[onSeg $hx $hy $x1 $y1 $x2 $y2]} { lappend touches "$name at [expr {$hx/$upi}],[expr {$hy/$upi}]" }
+        }
+        foreach w $ws {
+            lassign $w a b c e
+            foreach {ex ey} [list $a $b $c $e] {
+                if {[onSeg $ex $ey $x1 $y1 $x2 $y2] && !([list $ex $ey] eq $first || [list $ex $ey] eq $last)} {
+                    lappend touches "wire end at [expr {$ex/$upi}],[expr {$ey/$upi}]"
+                }
+            }
+            foreach {px py} [list $x1 $y1 $x2 $y2] {
+                if {[onSeg $px $py $a $b $c $e]} { lappend touches "existing wire at [expr {$px/$upi}],[expr {$py/$upi}]" }
+            }
+        }
+    }
+    lsort -unique $touches
+}
+
+proc ::orcadMcp::api::modifiedState {} {
+    set d [GetActivePMDesign]
+    if {$d eq "NULL" || $d eq ""} { return [jo active false modified false] }
+    set m 0
+    catch { set m [$d IsModified] }
+    jo active true modified [jbool $m] name [js [getName $d]]
 }

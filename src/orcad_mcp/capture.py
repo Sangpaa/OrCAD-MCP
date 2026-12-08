@@ -140,6 +140,59 @@ def capture_pid() -> int | None:
 
 
 # ---------------------------------------------------------------- launch
+def quit(save: bool = False, discard: bool = False, timeout: float = 30.0) -> dict:
+    """Close Capture so it can be started again (e.g. to reload a design from disk).
+
+    The active design is saved first with save=True; with unsaved changes and neither save nor discard it refuses.
+    A normal close (WM_CLOSE, save prompts answered) is tried first. The Cadence Login window, when open, keeps
+    the main window disabled and ignores close requests, so after the timeout the process is terminated; the
+    next capture_launch answers the recovery prompts this causes."""
+    pid = capture_pid()
+    if not pid:
+        return {"ok": True, "note": "Capture was not running"}
+    saved = None
+    try:
+        st = tcl_json("::orcadMcp::api::modifiedState", 20)
+    except OrcadError:
+        st = None
+    if save:
+        saved = tcl_json("::orcadMcp::api::saveDesign {}", 120) if st and st.get("active") else None
+    elif st and st.get("modified") and not discard:
+        raise OrcadError("the active design has unsaved changes: pass save=True or discard=True")
+    import win32con
+    import win32gui
+
+    frames = [w for w in winutil.windows(pid) if w["class"] == "OrCaptureFrame"]
+    if frames and frames[0]["enabled"]:
+        win32gui.PostMessage(frames[0]["hwnd"], win32con.WM_CLOSE, 0, 0)
+    answered = []
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(1)
+        if not winutil.pid_alive(pid):
+            return {"ok": True, "how": "closed", "saved": saved, "answered": answered}
+        for d in winutil.dialogs(pid):
+            btns = d.get("buttons") or []
+            texts = " ".join(d.get("texts") or [])
+            if "save" in texts.lower() or "Save" in (d.get("title") or ""):
+                for b in (("Yes to All", "Yes") if save else ("No to All", "No")):
+                    if b in btns:
+                        winutil.click(pid, b, d.get("title") or None)
+                        answered.append(b)
+                        break
+        if not frames or not frames[0]["enabled"]:
+            break  # a modal window (Cadence Login) blocks the normal close
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    for _ in range(20):
+        if not winutil.pid_alive(pid):
+            break
+        time.sleep(0.5)
+    sess = cadence.state_dir() / "capture_session.json"
+    sess.unlink(missing_ok=True)
+    return {"ok": not winutil.pid_alive(pid), "how": "terminated", "saved": saved, "answered": answered,
+            "note": "the next capture_launch answers Capture's crash-recovery prompts"}
+
+
 def _recovery_dialog(pid: int) -> tuple[str, str] | None:
     """(title, button) of a known post-crash prompt Capture shows at start, if one is open."""
     for d in winutil.dialogs(pid):
