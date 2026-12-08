@@ -124,6 +124,36 @@ def skill_str(s: str) -> str:
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def open_board(board: str, wait_s: float = 120.0) -> dict:
+    """Open another .brd in the running PCB Editor. axlOpenDesign is run from a one-shot timer: called directly
+    inside the bridge's poll callback it made PCB Editor exit."""
+    p = Path(board).resolve()
+    if not p.exists():
+        raise OrcadError(f"board not found: {p}")
+    path = str(p).replace("\\", "/")
+    skill("procedure( orcadMcpOpenLater(w id tm) axlOpenDesign(?design orcadMcpPendingBoard ?mode \"wf\"))\n"
+          f"orcadMcpPendingBoard = {skill_str(path)}\n"
+          "axlUIWTimerAdd(nil 300 t 'orcadMcpOpenLater)", 30)
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        time.sleep(2)
+        if not allegro_pids():
+            return {"ok": False, "error": "PCB Editor exited while opening the board"}
+        for pid in allegro_pids():
+            dl = [d for d in winutil.dialogs(pid) if d.get("buttons")]
+            if dl:
+                return {"ok": False, "error": "PCB Editor is waiting on a dialog (unsaved changes?); answer it with "
+                        "allegro_answer_dialog, then check with allegro_skill('axlCurrentDesign()').",
+                        "dialogs": [{k: d.get(k) for k in ("title", "texts", "buttons")} for d in dl]}
+        try:
+            cur = skill("axlCurrentDesign()", 10).strip().strip('"')
+        except OrcadError:
+            continue
+        if cur.lower() == p.stem.lower():
+            return {"ok": True, "seconds": round(time.time() - t0), "design": cur}
+    return {"ok": False, "error": f"{p.name} was not open after {wait_s:.0f} s"}
+
+
 def launch(board: str | None = None, wait_s: float = 300.0) -> dict:
     import subprocess
 
@@ -135,8 +165,7 @@ def launch(board: str | None = None, wait_s: float = 300.0) -> dict:
     exe = cadence.tool("allegro.exe")
     args = [str(exe)] + ([str(Path(board).resolve())] if board else [])
     cwd = str(Path(board).resolve().parent) if board else str(exe.parent)
-    subprocess.Popen(args, cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL, env=cadence.env(),
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    cadence.spawn(args, cwd)
     t0 = time.time()
     while time.time() - t0 < wait_s:
         time.sleep(3)

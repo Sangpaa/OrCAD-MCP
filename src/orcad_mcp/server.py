@@ -9,7 +9,7 @@ from importlib import resources
 import anyio
 from mcp.server.fastmcp import FastMCP
 
-from . import allegro, apidocs, cadence, capture, pcb, pspice, winutil
+from . import allegro, apidocs, cadence, capture, netlist, pcb, pspice, winutil
 from .errors import OrcadError
 
 INSTRUCTIONS = """Drives Cadence OrCAD 25.1 on this PC.
@@ -100,10 +100,12 @@ def orcad_uninstall_bridges() -> str:
 
 # ------------------------------------------------------------------ Capture
 @mcp.tool()
-def capture_launch(design: str = "", wait_s: int = 240) -> str:
-    """Start Capture (optionally opening a .opj/.dsn) and wait until its bridge answers.
-    Stops early and lists the dialog if Capture waits on one (crash-recovery prompt, licence choice)."""
-    return _run(capture.launch, design or None, wait_s)
+def capture_launch(design: str = "", wait_s: int = 300, recover: bool = True) -> str:
+    """Start Capture (optionally opening a .opj/.dsn) and wait until its bridge answers (1-3 min: licence checkout).
+    Capture runs independently of this server. With recover, the prompts Capture shows after a crash
+    ("did not launch properly" -> No, crash report -> Close, then it exits) are answered and Capture is started
+    again. Other dialogs (licence choice, ...) stop the wait and are listed."""
+    return _run(capture.launch, design or None, wait_s, recover)
 
 
 @mcp.tool()
@@ -163,8 +165,10 @@ def capture_list_nets(design: str = "") -> str:
 
 @mcp.tool()
 def capture_set_part_property(ref: str, name: str, value: str, design: str = "") -> str:
-    """Set a property (e.g. 'PCB Footprint', 'Value') on every part instance whose reference is ref.
-    Not saved until capture_save_design."""
+    """Set a property (e.g. 'PCB Footprint', 'Value') on the part(s) with reference ref, on both the schematic
+    instances and their hierarchy occurrences. ref may be a package (U2), an instance reference, or one occurrence
+    (U4A: only that occurrence). The netlist reads occurrence values, so in a hierarchical design setting only the
+    instance is not enough. Not saved until capture_save_design."""
     q = capture.tcl_quote
     return _run(capture.tcl_json, f"::orcadMcp::api::setPartProperty {q(design)} {q(ref)} {q(name)} {q(value)}", 60)
 
@@ -204,6 +208,36 @@ def capture_reload_bridge() -> str:
         capture.install()
         return {"reloaded": capture.tcl("::orcadMcp::reload", 20)}
     return _run(f)
+
+
+@mcp.tool()
+def capture_list_occurrences(design: str = "", with_properties: bool = False) -> str:
+    """Flattened hierarchy: every part occurrence with its occurrence reference (U4A), hierarchy path
+    (halfadd_B/U4), value and footprint. A schematic used twice appears once per use. Hierarchical blocks are
+    listed too (value = the child schematic)."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::occurrences {q(design)} {1 if with_properties else 0}", 120)
+
+
+@mcp.tool()
+def capture_netlist(design: str, out_dir: str = "", footprint_prop: str = "PCB Footprint",
+                    include_nets: bool = True) -> str:
+    """Create the PCB Editor (Allegro) netlist of a .dsn with pstswp and return flat parts and nets
+    (net -> ["U1.6", ...], pin numbers). Runs from the file on disk, so save edits first (capture_save_design).
+    out_dir defaults to a temp folder; point it at <project>/allegro to feed a board. Every part needs footprint_prop."""
+    def f():
+        r = netlist.generate(design, out_dir or None, footprint_prop)
+        if not include_nets:
+            r.pop("nets", None)
+        return r
+    return _run(f)
+
+
+@mcp.tool()
+def capture_bom(design: str, footprint_prop: str = "PCB Footprint") -> str:
+    """Bill of materials of a .dsn (saved file), grouped by part / value / footprint with quantities and
+    occurrence references, built from the flat netlist."""
+    return _run(netlist.bom, design, footprint_prop)
 
 
 # ------------------------------------------------------------------ PSpice
@@ -267,10 +301,16 @@ def pcb_extract(board: str, view: str, fields: list[str]) -> str:
 # ------------------------------------------------------------------ PCB Editor (live)
 @mcp.tool()
 def allegro_launch(board: str = "", wait_s: int = 300) -> str:
-    """Start PCB Editor (optionally opening a .brd) and wait for its SKILL bridge. To switch boards, exit PCB Editor
-    (allegro_skill('axlShell("exit")'), which never replies) and launch again: axlOpenDesign from the bridge
-    made PCB Editor exit in testing."""
+    """Start PCB Editor (optionally opening a .brd) and wait for its SKILL bridge. It runs independently of this
+    server (closing Claude does not close it)."""
     return _run(allegro.launch, board or None, wait_s)
+
+
+@mcp.tool()
+def allegro_open_board(board: str, wait_s: int = 120) -> str:
+    """Open another .brd in the running PCB Editor (replacing the current one; save it first with
+    allegro_skill('axlSaveDesign()') if it has changes)."""
+    return _run(allegro.open_board, board, wait_s)
 
 
 @mcp.tool()

@@ -32,9 +32,54 @@ def bin_dir() -> Path:
 
 def tool(name: str) -> Path:
     p = bin_dir() / name
+    if not p.exists() and not p.suffix:
+        p = p.with_suffix(".exe")
     if not p.exists():
         raise OrcadError(f"{name} not found in {bin_dir()}")
     return p
+
+
+def spawn(args: list[str], cwd: str) -> int:
+    """Start a GUI app so it outlives this server and its client. Started as a child of the server, PCB Editor
+    exited when the MCP client shut the server down (the client also puts servers in a kill-on-close Windows job),
+    taking unsaved work with it. Win32_Process.Create (WMI) starts it with no tie to this process tree; plain
+    Popen is the fallback when WMI is unavailable."""
+    import subprocess
+
+    try:
+        return _wmi_create(args, cwd)
+    except Exception:
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        p = subprocess.Popen(args, cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env(), creationflags=flags)
+        return p.pid
+
+
+def _wmi_create(args: list[str], cwd: str) -> int:
+    import subprocess
+
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
+    try:
+        wmi = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()
+        startup.EnvironmentVariables = [f"{k}={v}" for k, v in env().items()]
+        startup.ShowWindow = 1
+        proc = wmi.Get("Win32_Process")
+        inp = proc.Methods_("Create").InParameters.SpawnInstance_()
+        inp.CommandLine = subprocess.list2cmdline(args)
+        inp.CurrentDirectory = cwd
+        inp.ProcessStartupInformation = startup
+        out = proc.ExecMethod_("Create", inp)
+        rc, pid = int(out.ReturnValue), int(out.ProcessId or 0)
+        del out, inp, proc, startup, wmi
+        if rc != 0:
+            raise OrcadError(f"WMI Win32_Process.Create returned {rc} for {args[0]}")
+        return pid
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def release() -> str:

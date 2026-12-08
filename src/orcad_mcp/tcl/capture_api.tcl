@@ -202,17 +202,67 @@ proc ::orcadMcp::api::setPartProperty {path ref name value} {
     set d [design $path]
     set st [DboState]
     set n 0
+    set cn [DboTclHelper_sMakeCString $name]
+    set cv [DboTclHelper_sMakeCString $value]
     forPages $d sch pg pgName {
         forInsts $pg inst {
             if {[instRef $inst] eq $ref} {
-                set s [$inst SetEffectivePropStringValue [DboTclHelper_sMakeCString $name] [DboTclHelper_sMakeCString $value]]
+                $inst SetEffectivePropStringValue $cn $cv
                 incr n
             }
         }
     }
-    if {$n == 0} { error "no part with reference $ref" }
+    # Occurrences carry their own values in a hierarchical design (the netlist reads these): set those whose
+    # occurrence reference (U4A) or package reference (U4) matches.
+    set no 0
+    foreach o [occList [$d GetRootOccurrence $st]] {
+        set r [occRef $o]
+        if {$r eq $ref || [occPkgRef $o] eq $ref} {
+            $o SetEffectivePropStringValue $cn $cv
+            incr no
+        }
+    }
+    if {$n == 0 && $no == 0} { error "no part with reference $ref" }
     catch {$d MarkModified}
-    jo ref [js $ref] property [js $name] value [js $value] instances_changed $n saved false
+    jo ref [js $ref] property [js $name] value [js $value] instances_changed $n occurrences_changed $no saved false
+}
+
+# ---- hierarchy occurrences (the flattened design)
+proc ::orcadMcp::api::occList {occ} {
+    set st [DboState]
+    set out {}
+    set it [$occ NewChildrenIter $st $::IterDefs_INSTS]
+    set c [$it NextOccurrence $st]
+    while {$c ne "NULL"} {
+        set c [DboOccurrenceToDboInstOccurrence $c]
+        lappend out $c
+        lappend out {*}[occList $c]
+        set c [$it NextOccurrence $st]
+    }
+    delete_DboOccurrenceChildrenIter $it
+    return $out
+}
+proc ::orcadMcp::api::occRef {o} { set c [cstr]; $o GetReferenceDesignator $c; str $c }
+proc ::orcadMcp::api::occPkgRef {o} { set c [cstr]; if {[catch {$o GetReference $c}]} { return "" }; str $c }
+proc ::orcadMcp::api::occProp {o name} {
+    set c [cstr]; $o GetEffectivePropStringValue [DboTclHelper_sMakeCString $name] $c; str $c
+}
+proc ::orcadMcp::api::occurrences {path {withProps 0}} {
+    set d [design $path]
+    set st [DboState]
+    set out {}
+    foreach o [occList [$d GetRootOccurrence $st]] {
+        set pn [cstr]; $o GetPathName $pn
+        set f [list ref [js [occRef $o]] package [js [occPkgRef $o]] path [js [str $pn]] \
+            value [js [occProp $o Value]] footprint [js [occProp $o {PCB Footprint}]]]
+        if {$withProps} {
+            set pl {}
+            foreach {k v} [effProps $o] { lappend pl $k [js $v] }
+            lappend f properties [jo {*}$pl]
+        }
+        lappend out [jo {*}$f]
+    }
+    ja $out
 }
 
 proc ::orcadMcp::api::saveDesign {path} {

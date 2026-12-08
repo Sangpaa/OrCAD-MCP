@@ -140,32 +140,70 @@ def capture_pid() -> int | None:
 
 
 # ---------------------------------------------------------------- launch
-def launch(design: str | None = None, wait_s: float = 240.0) -> dict:
-    """Start Capture (optionally opening a .opj/.dsn) and wait for the bridge to answer."""
+def _recovery_dialog(pid: int) -> tuple[str, str] | None:
+    """(title, button) of a known post-crash prompt Capture shows at start, if one is open."""
+    for d in winutil.dialogs(pid):
+        texts = " ".join(d.get("texts") or [])
+        if "did not launch properly" in texts and "No" in (d.get("buttons") or []):
+            return d.get("title") or "", "No"
+        if "quit unexpectedly" in texts and "Close" in (d.get("buttons") or []):
+            return d.get("title") or "", "Close"
+    return None
+
+
+def launch(design: str | None = None, wait_s: float = 300.0, recover: bool = True) -> dict:
+    """Start Capture (optionally opening a .opj/.dsn) and wait for the bridge to answer.
+
+    After a crash or kill Capture asks "did not launch properly ... Yes/No" and then shows a crash report and
+    exits; with recover=True those are answered (No, Close) and Capture is started once more."""
     if capture_pid():
         raise OrcadError("Capture is already running; use capture_status, or close it first.")
     sess = cadence.state_dir() / "capture_session.json"
-    if sess.exists():
-        sess.unlink()
     exe = cadence.tool("Capture.exe")
     args = [str(exe)] + ([str(Path(design).resolve())] if design else [])
-    subprocess.Popen(args, cwd=str(exe.parent), close_fds=True, stdin=subprocess.DEVNULL, env=cadence.env(),
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
     t0 = time.time()
-    while time.time() - t0 < wait_s:
-        time.sleep(3)
-        pid = capture_pid()
-        if pid and sess.exists():
-            try:
-                return {"ok": True, "seconds": round(time.time() - t0), "status": tcl_json("::orcadMcp::api::status", 20)}
-            except OrcadError:
-                pass
-        if pid:
+    answered: list[str] = []
+    for attempt in range(3):
+        if sess.exists():
+            sess.unlink()
+        cadence.spawn(args, str(exe.parent))
+        started = time.time()
+        while time.time() - t0 < wait_s:
+            time.sleep(3)
+            pid = capture_pid()
+            if not pid:
+                if time.time() - started > 15:
+                    break  # exited (e.g. after the crash report): start again
+                continue
+            if sess.exists():
+                try:
+                    st = tcl_json("::orcadMcp::api::status", 20)
+                except OrcadError:
+                    continue
+                out = {"ok": True, "seconds": round(time.time() - t0), "status": st}
+                if answered:
+                    out["recovered"] = answered
+                if design and not st.get("active_design"):
+                    # Capture ignores a design given on its command line here: open it through the bridge.
+                    try:
+                        tcl(f"Open {tcl_quote(str(Path(design).resolve()))}", 120)
+                        out["status"] = tcl_json("::orcadMcp::api::status", 20)
+                    except OrcadError as e:
+                        out["note"] = f"Capture is up but opening the design failed: {e}"
+                return out
+            rec = _recovery_dialog(pid) if recover else None
+            if rec:
+                winutil.click(pid, rec[1], rec[0] or None)
+                answered.append(f"{rec[0] or '(untitled)'} -> {rec[1]}")
+                continue
             dl = [d for d in _dialog_summary(pid) if d["buttons"]]
             if dl:
                 return {"ok": False, "seconds": round(time.time() - t0),
                         "error": "Capture is waiting on a dialog; answer it with capture_answer_dialog, then call capture_status.",
                         "dialogs": dl}
+        else:
+            break
+        if not recover:
+            break
     return {"ok": False, "error": f"the bridge did not come up within {wait_s:.0f} s (licence checkout is slow; call capture_status later)",
-            "dialogs": _dialog_summary(capture_pid()) if capture_pid() else []}
+            "answered": answered, "dialogs": _dialog_summary(capture_pid()) if capture_pid() else []}
