@@ -6,6 +6,7 @@ MCP server for Cadence OrCAD 25.1 on Windows: Capture schematics (live), PSpice 
 |---|---|---|
 | Capture | Tcl bridge loaded by Capture at startup, 127.0.0.1 only, random token per session | a running Capture |
 | PSpice | `psp_cmd.exe` on a netlist, results forced to `.PROBE/CSDF` text | nothing running |
+| Netlist / BOM | `pstswp.exe` on the saved .dsn (the netlister Capture runs for PCB Editor) | nothing running |
 | PCB Editor (read) | `extracta.exe` / `report.exe` on the .brd | nothing running |
 | PCB Editor (live) | SKILL bridge loaded from `allegro.ilinit`, polls a request folder every 250 ms | a running PCB Editor |
 
@@ -25,6 +26,17 @@ claude mcp add --scope user orcad -- C:\Users\<you>\Desktop\OrCAD-MCP\.venv\Scri
 
 `--uninstall` removes them. OrCAD sets `HOME=C:\SPB_Data`; the server reads HOME from the environment or the registry.
 
+## Tools
+
+- **Setup:** `orcad_status`, `orcad_install_bridges`, `orcad_uninstall_bridges`
+- **Capture (live):** `capture_launch`, `capture_status`, `capture_dialogs`, `capture_answer_dialog`, `capture_open_design`, `capture_design_info`, `capture_list_parts`, `capture_list_occurrences`, `capture_list_nets`, `capture_set_part_property`, `capture_save_design`, `capture_selection`, `capture_tcl`, `capture_api_search`, `capture_reload_bridge`
+- **Netlist / BOM (batch):** `capture_netlist`, `capture_bom`
+- **PSpice (batch):** `pspice_simulate`, `pspice_waveform`
+- **PCB (batch):** `pcb_read_board`, `pcb_report`, `pcb_extract`
+- **PCB Editor (live):** `allegro_launch`, `allegro_open_board`, `allegro_skill`, `allegro_dialogs`, `allegro_answer_dialog`
+
+Not available: placing parts or drawing wires (see below), Capture DRC.
+
 ## Notes from bring-up (OrCAD 25.1 P001)
 
 - MCP clients may start the server with a trimmed environment (no `CDS_LIC_FILE`). `psp_cmd` then hangs forever and `extracta` fails its licence check, so the server fills missing Cadence variables (`CDS_LIC_FILE`, `CDS_LIC_ONLY`, `HOME`, ...) from the registry for every child process.
@@ -34,5 +46,11 @@ claude mcp add --scope user orcad -- C:\Users\<you>\Desktop\OrCAD-MCP\.venv\Scri
 - A standalone `tclsh` / Python Dbo session (`DboTclHelper_sCreateSession`) did not open within 90 s; likely the same licence wait, untested beyond that.
 - `SelectPMItem` + `OPage` (returning 0) on the legacy FULLADD sample was followed by a Capture crash 4 out of 4 times (paced 4 s apart, and with the eval deferred out of the socket callback; the Cadence Login window was open each time). The cause is not isolated, so UI placement (`OPage`, `PlacePart`, `PlaceWire`) is not exposed as a tool; the typed tools use the Dbo database API.
 - Parts and properties are per instance: a multi-part package (U1A, U1B) is two instances with reference U1, and hierarchical blocks are listed as parts.
+- In a hierarchical design every occurrence (U4A in the second use of a schematic) carries its own property values, and the netlister reads those. Setting `PCB Footprint` on the instances alone left pstswp reporting it missing; `capture_set_part_property` therefore sets instances and occurrences.
+- Placing through the Dbo API (`DboPage::NewPlacedInst` from `Discrete.olb`, `NewWireScalar`) creates the objects in memory, but `DboSession_SaveDesign` did not write them (file unchanged, gone after reopening), and pins of new wires did not join nets in memory. `ExpandSubTreeOccurrences` on the root, tried to give new parts occurrences, reset the annotation of the second hierarchy block (U3C became U3A). No placement tool is shipped.
+- Capture's `DboTclBom_GetBOMJSON` crashed Capture; `capture_bom` is built from the pstswp netlist instead. `CloseProject` through the bridge also made Capture exit.
+- Started as a child of the MCP server, Capture and PCB Editor exited when the MCP client shut the server down. They are now started through WMI (`Win32_Process.Create`) and run independently.
+- After a crash, Capture's next start asks "did not launch properly" (No), then shows a crash report (Close) and exits; `capture_launch` answers both and starts it again. It also opens the requested design through the bridge, since Capture ignored a design given on its command line.
+- `axlOpenDesign` called inside the SKILL bridge's poll callback made PCB Editor exit; `allegro_open_board` runs it from a one-shot `axlUIWTimerAdd` timer instead.
 - The PCB Editor bridge's request folder has no token (anyone who can write to %HOME%\\cdssetup\\orcad_mcp\\inbox can run SKILL); it is meant for a single-user PC. Stale requests are purged when PCB Editor starts.
-- Capture nets are reported per schematic (not flattened across hierarchy).
+- `capture_list_nets` reports nets per schematic (not flattened); `capture_netlist` gives the flat nets with occurrence-level pin references.

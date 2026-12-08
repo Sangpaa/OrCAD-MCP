@@ -15,22 +15,25 @@ from .errors import OrcadError
 INSTRUCTIONS = """Drives Cadence OrCAD 25.1 on this PC.
 
 Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge that Capture loads at startup.
-- First use: orcad_install_bridges, then capture_launch (licence checkout takes 1-3 minutes).
-- Read: capture_design_info, capture_list_parts, capture_list_nets (active design, or design=<path to .dsn>).
-- Edit: capture_set_part_property, then capture_save_design. Anything else: capture_tcl with the Capture Tcl API;
-  look commands up first with capture_api_search (Dbo database API, snippets, PSpice commands).
-- Avoid Capture's page/placement UI commands (OPage, PlacePart, ...) through capture_tcl: in testing on 25.1 P001,
-  SelectPMItem + OPage (which returned 0) was followed by a Capture crash four times out of four (legacy FULLADD
-  sample, Cadence Login window open). Cause not isolated. Prefer the Dbo database API.
-- After a crash or kill, Capture's next start shows "Capture Custom Launch" (answer No) and then a crash report
-  ("This application has quit unexpectedly": Close; Capture then exits) - launch once more after that.
+- First use: orcad_install_bridges, then capture_launch (licence checkout takes 1-3 minutes; it answers the
+  post-crash prompts itself). Capture keeps running after this server stops.
+- Read: capture_design_info, capture_list_parts, capture_list_nets (per schematic), capture_list_occurrences
+  (flattened hierarchy) - active design, or design=<path to .dsn>.
+- Edit: capture_set_part_property (instances and hierarchy occurrences), then capture_save_design.
+- Netlist / BOM: capture_netlist and capture_bom run pstswp on the SAVED .dsn (no Capture needed): flat nets with
+  pin numbers, and a grouped BOM. Every part needs a PCB Footprint.
+- Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
+- Placing parts or drawing wires is not supported: Dbo NewPlacedInst/NewWireScalar objects were not saved by
+  DboSession_SaveDesign, and the UI commands (OPage, PlacePart) were followed by Capture crashes. Also avoid
+  DboTclBom_GetBOMJSON and CloseProject through capture_tcl (both made Capture exit).
 - A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
 
 PSpice: pspice_simulate runs psp_cmd on netlist text or a .cir (each run checks out a licence, ~100 s here);
 pspice_waveform reads traces from the resulting .csd (mag/db/phase, decimated or at given x values).
 
 PCB Editor: pcb_read_board / pcb_report / pcb_extract read a .brd in batch (no GUI, ~30 s per call).
-allegro_skill evaluates SKILL in a running PCB Editor (allegro_launch; bridge loaded from allegro.ilinit).
+allegro_launch / allegro_open_board / allegro_skill drive a running PCB Editor through a SKILL bridge
+(loaded from allegro.ilinit).
 """
 
 mcp = FastMCP("orcad-mcp", instructions=INSTRUCTIONS)
