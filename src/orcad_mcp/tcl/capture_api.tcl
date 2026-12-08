@@ -520,3 +520,37 @@ proc ::orcadMcp::api::deletePart {path ref} {
     if {$n == 0} { error "no part with reference $ref" }
     jo ref [js $ref] deleted $n saved false
 }
+
+# Give every part occurrence a unique reference: occurrences of one instance in a schematic used several times
+# share the instance's reference (pstswp: "Duplicate Reference Designator"); unannotated ones end in '?'.
+# Single-section parts only (R12, C3): multi-section packages (U2A/U2B) are left alone and reported.
+proc ::orcadMcp::api::annotate {path dryRun} {
+    set st [DboState]
+    set d [design $path]
+    set occs {}
+    foreach o [occList [$d GetRootOccurrence $st]] {
+        set v [occProp $o Value]
+        if {[string match -nocase *.SCH $v]} continue
+        set pn [cstr]; $o GetPathName $pn
+        lappend occs [list $o [occRef $o] [str $pn]]
+    }
+    set used [dict create]
+    set seen [dict create]
+    foreach x $occs { dict set used [lindex $x 1] 1 }
+    set changes {}; set skipped {}
+    foreach x $occs {
+        lassign $x o ref p
+        set dup [dict exists $seen $ref]
+        dict set seen $ref 1
+        if {!$dup && [string first ? $ref] < 0} continue
+        if {![regexp {^([A-Za-z_]+)(\d*)\??$} $ref -> pre num]} { lappend skipped [jo path [js $p] ref [js $ref]]; continue }
+        set n 1
+        while {[dict exists $used $pre$n]} { incr n }
+        set new $pre$n
+        dict set used $new 1
+        if {!$dryRun} { $o SetReference [DboTclHelper_sMakeCString $new] }
+        lappend changes [jo path [js $p] old [js $ref] new [js $new]]
+    }
+    if {!$dryRun && [llength $changes]} { catch {$d MarkModified [$d GetRootOccurrence $st]} }
+    jo changes [ja $changes] skipped_multi_section [ja $skipped] applied [jbool [expr {!$dryRun}]] saved false
+}

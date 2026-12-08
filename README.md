@@ -30,12 +30,14 @@ claude mcp add --scope user orcad -- C:\Users\<you>\Desktop\OrCAD-MCP\.venv\Scri
 
 - **Setup:** `orcad_status`, `orcad_install_bridges`, `orcad_uninstall_bridges`
 - **Capture (live):** `capture_launch`, `capture_status`, `capture_dialogs`, `capture_answer_dialog`, `capture_open_design`, `capture_design_info`, `capture_list_parts`, `capture_list_occurrences`, `capture_list_nets`, `capture_set_part_property`, `capture_save_design`, `capture_selection`, `capture_tcl`, `capture_api_search`, `capture_reload_bridge`
+- **Capture drawing (live, database edits):** `capture_list_library_parts`, `capture_place_part`, `capture_part_pins`, `capture_add_wire`, `capture_connect_pins`, `capture_add_power`, `capture_add_net_label`, `capture_delete_part`, `capture_annotate`
+- **Checks (batch):** `capture_check_design`
 - **Netlist / BOM (batch):** `capture_netlist`, `capture_bom`
 - **PSpice (batch):** `pspice_simulate`, `pspice_waveform`
 - **PCB (batch):** `pcb_read_board`, `pcb_report`, `pcb_extract`
 - **PCB Editor (live):** `allegro_launch`, `allegro_open_board`, `allegro_skill`, `allegro_dialogs`, `allegro_answer_dialog`
 
-Not available: placing parts or drawing wires (see below), Capture DRC (not attempted).
+Capture's built-in DRC is not wrapped (see below); `capture_check_design` covers missing footprints, unannotated parts, unconnected pins and single-pin nets.
 
 ## Notes from bring-up (OrCAD 25.1 P001)
 
@@ -47,11 +49,13 @@ Not available: placing parts or drawing wires (see below), Capture DRC (not atte
 - `SelectPMItem` + `OPage` (returning 0) on the legacy FULLADD sample was followed by a Capture crash 4 out of 4 times (paced 4 s apart, and with the eval deferred out of the socket callback; the Cadence Login window was open each time). The cause is not isolated, so UI placement (`OPage`, `PlacePart`, `PlaceWire`) is not exposed as a tool; the typed tools use the Dbo database API.
 - Parts and properties are per instance: a multi-part package (U1A, U1B) is two instances with reference U1, and hierarchical blocks are listed as parts.
 - In a hierarchical design every occurrence (U4A in the second use of a schematic) carries its own property values, and the netlister reads those. Setting `PCB Footprint` on the instances alone left pstswp reporting it missing; `capture_set_part_property` therefore sets instances and occurrences.
-- Placing through the Dbo API (`DboPage::NewPlacedInst` from `Discrete.olb`, `NewWireScalar`) creates the objects in memory, but after `DboSession_SaveDesign` and reopening they are not on the page (the instance name and property strings are in the file, the page lists only the old parts), and pins of new wires did not join nets in memory. `ExpandSubTreeOccurrences` on the root, tried to give new parts occurrences, reset the annotation of the second hierarchy block (U3C became U3A). No placement tool is shipped.
+- Placing through the Dbo API (`DboPage::NewPlacedInst`, `NewWireScalar`, `NewGlobal`, `DboWire::NewAlias`) needs the page written explicitly: `DboSchematic_SavePage` + `DboDesign::SaveSchematic`, then `DboSession_SaveDesign`. With `DboSession_SaveDesign` alone the new objects, and instance property edits, were lost on reopen. With the page saves, parts, wires, net labels, power symbols and deletions all appear in the netlist read from disk, with no reload.
+- Power symbols (`capsym.olb` globals) connect at a hotspot offset from their origin (VCC_ARROW 0.1,0.1; GND 0.1,0); `capture_add_power` measures it and places the symbol so the hotspot lands on the given point.
+- In a schematic used more than once, a new part gets hierarchy occurrences only after Capture reloads the design, and all of them share the instance reference (pstswp: Duplicate Reference Designator). Save, `capture_launch` again, then `capture_annotate`. `ExpandSubTreeOccurrences` on the root, the in-memory alternative, reset the annotation of the existing occurrences (U3C became U3A) and is not used.
+- Capture's DRC (`COrSpecificProjectManagerWrapper_PerformDRC`) returned 0 and wrote nothing; its results (`capGetDRCList`) need an `OrTclAdvancedDrc::Type` value the Tcl API does not expose.
 - A probe of `DboTclBom_GetBOMJSON` (four argument variants in one call, one of them a plain string where a std::string pointer was expected) crashed Capture; cause not isolated. `capture_bom` is built from the pstswp netlist instead. `CloseProject` made Capture exit once, after discarding edits that included the occurrence expansion below.
-- Opening the PSpice sample `lowpass.opj` through the bridge crashed Capture three times, from a Korean-named and from an ASCII path, so the path is not the cause. `capture_netlist` / `capture_bom` on the same design in the Korean-named folder worked.
-- pstswp arguments were not taken from a Cadence source; `-l 31` is assumed to be the net-name length limit Capture uses by default (`long_names` passes 255).
-- Capture DRC was not attempted.
+- Opening `lowpass.opj` (PSpice advanced-analysis sample) in the GUI crashed Capture three times at the same address in `COrCMSysUtilsAdaptor` (constraint-manager code), from a Korean-named and an ASCII path. Passing `design=<path to .dsn>` instead opens it in the database session without a GUI window; reading, placing, property edits, saving and BOM all worked that way, from the Korean-named folder.
+- pstswp's `-l` is the name-length limit: with 31, part names longer than 31 characters were truncated (`ORCAP-36006 ... is renamed`); the tools pass 255 by default.
 - Started as a child of the MCP server, Capture and PCB Editor exited when the MCP client shut the server down. They are now started through WMI (`Win32_Process.Create`) and run independently.
 - After a crash, Capture's next start asks "did not launch properly" (No), then shows a crash report (Close) and exits; `capture_launch` answers both and starts it again. It also opens the requested design through the bridge, since Capture ignored a design given on its command line.
 - `axlOpenDesign` called inside the SKILL bridge's poll callback made PCB Editor exit; `allegro_open_board` runs it from a one-shot `axlUIWTimerAdd` timer instead.

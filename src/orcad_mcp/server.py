@@ -25,12 +25,15 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
 - Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
 - Draw: capture_list_library_parts -> capture_place_part (returns pin coordinates) -> capture_connect_pins /
   capture_add_wire, capture_add_power, capture_add_net_label, capture_delete_part -> capture_save_design ->
-  capture_netlist or capture_check_design to confirm the connections. These edit the database: an open page
-  window does not redraw until reopened.
+  capture_netlist or capture_check_design to confirm the connections. These edit the database; an open page
+  window may not show the change until it is reopened.
 - Avoid through capture_tcl: SelectPMItem + OPage (followed by Capture crashes), DboTclBom_GetBOMJSON and
   CloseProject (each made Capture exit once), page UpdatePageState / pin GetWire (one crash), and continue/break
   inside your own Dbo iterator loops without advancing the iterator (Capture hangs).
-- Opening a design can crash Capture (the PSpice sample lowpass.opj did, from any path); capture_launch reports it.
+- design=<path to .dsn> opens a design in the database session without a GUI window. Use it when opening in
+  the GUI crashes Capture (the lowpass.opj sample did, in constraint-manager code); all read/edit/save tools work so.
+- Hierarchy: parts placed in a schematic used several times share one reference until annotated; save, restart
+  Capture (capture_launch) so it builds their occurrences, then capture_annotate and save.
 - A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
 
 PSpice: pspice_simulate runs psp_cmd on netlist text or a .cir (each run checks out a licence, ~100 s here);
@@ -270,7 +273,7 @@ def capture_place_part(library: str, part: str, x_in: float, y_in: float, ref: s
     or a view ('R.Normal'); x_in/y_in in inches from the page origin (top-left, y down); rotation 0/90/180/270;
     unit = section index for multi-part packages (0 = A). properties e.g. {"Value": "10k", "PCB Footprint": "0603"}.
     Returns the pins with their coordinates (wire to those). schematic/page are needed when the design has several.
-    An open page window does not redraw: close and reopen the page to see it. Not on disk until capture_save_design."""
+    An open page window may not show it until reopened. Not on disk until capture_save_design."""
     q = capture.tcl_quote
     props = [x for kv in (properties or {}).items() for x in kv]
     return _run(capture.tcl_json, f"::orcadMcp::api::placePart {q(design)} {q(library)} {q(part)} {q(ref)} {float(x_in)} "
@@ -330,6 +333,15 @@ def capture_delete_part(ref: str, design: str = "") -> str:
     """Delete every placed instance with this reference (wires stay)."""
     q = capture.tcl_quote
     return _run(capture.tcl_json, f"::orcadMcp::api::deletePart {q(design)} {q(ref)}", 120)
+
+
+@mcp.tool()
+def capture_annotate(dry_run: bool = False, design: str = "") -> str:
+    """Give part occurrences unique references: parts placed in a schematic that is used several times share one
+    reference until annotated (pstswp: Duplicate Reference Designator), and new parts may be 'R?'. New parts only
+    get hierarchy occurrences after Capture reloads the design (save, then capture_launch again). Single-section
+    parts only. Then capture_save_design."""
+    return _run(capture.tcl_json, f"::orcadMcp::api::annotate {capture.tcl_quote(design)} {1 if dry_run else 0}", 120)
 
 
 @mcp.tool()
