@@ -89,7 +89,7 @@ def skill(code: str, timeout: float = 60.0) -> str:
         raise OrcadError("PCB Editor (allegro.exe) is not running: start it with allegro_launch.")
     inbox = _inbox()
     if not inbox.is_dir():
-        raise OrcadError("the PCB Editor bridge is not up: call allegro_install_bridge and restart PCB Editor.")
+        raise OrcadError("the PCB Editor bridge is not up: call orcad_install_bridges and restart PCB Editor.")
     rid = uuid.uuid4().hex[:10]
     tmp = inbox / f"req_{rid}.tmp"
     tmp.write_text(code, encoding="utf-8")

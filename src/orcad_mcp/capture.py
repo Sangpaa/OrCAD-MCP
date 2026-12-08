@@ -79,7 +79,7 @@ def _not_running_hint() -> str:
     pids = winutil.pids_of("Capture.exe")
     st = install_status()
     if not st["autoload_installed"]:
-        return "the Capture bridge is not installed: call capture_install_bridge, then (re)start Capture."
+        return "the Capture bridge is not installed: call orcad_install_bridges, then (re)start Capture."
     if pids:
         return ("Capture is running but its bridge is not up (it starts when Capture finishes loading; "
                 "a Capture started before the install needs a restart). Check capture_dialogs for a dialog "
