@@ -24,8 +24,10 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
   pin numbers, and a grouped BOM. Every part needs a PCB Footprint.
 - Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
 - Placing parts or drawing wires is not supported: Dbo NewPlacedInst/NewWireScalar objects were not saved by
-  DboSession_SaveDesign, and the UI commands (OPage, PlacePart) were followed by Capture crashes. Also avoid
-  DboTclBom_GetBOMJSON and CloseProject through capture_tcl (both made Capture exit).
+  DboSession_SaveDesign (not on the page after reopening), and SelectPMItem + OPage was followed by Capture
+  crashes. Probing DboTclBom_GetBOMJSON crashed Capture once and CloseProject made it exit once (causes not
+  isolated): avoid both through capture_tcl.
+- Opening a design can crash Capture (the PSpice sample lowpass.opj did, from any path); capture_launch reports it.
 - A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
 
 PSpice: pspice_simulate runs psp_cmd on netlist text or a .cir (each run checks out a licence, ~100 s here);
@@ -224,12 +226,14 @@ def capture_list_occurrences(design: str = "", with_properties: bool = False) ->
 
 @mcp.tool()
 def capture_netlist(design: str, out_dir: str = "", footprint_prop: str = "PCB Footprint",
-                    include_nets: bool = True) -> str:
+                    include_nets: bool = True, long_names: bool = False) -> str:
     """Create the PCB Editor (Allegro) netlist of a .dsn with pstswp and return flat parts and nets
     (net -> ["U1.6", ...], pin numbers). Runs from the file on disk, so save edits first (capture_save_design).
-    out_dir defaults to a temp folder; point it at <project>/allegro to feed a board. Every part needs footprint_prop."""
+    out_dir defaults to a temp folder; point it at <project>/allegro to feed a board. Every part needs footprint_prop.
+    long_names passes a 255-character name limit to pstswp instead of 31 (pstswp option -l; 31 is assumed to be
+    Capture's default, not verified)."""
     def f():
-        r = netlist.generate(design, out_dir or None, footprint_prop)
+        r = netlist.generate(design, out_dir or None, footprint_prop, long_names=long_names)
         if not include_nets:
             r.pop("nets", None)
         return r

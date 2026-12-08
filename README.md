@@ -35,7 +35,7 @@ claude mcp add --scope user orcad -- C:\Users\<you>\Desktop\OrCAD-MCP\.venv\Scri
 - **PCB (batch):** `pcb_read_board`, `pcb_report`, `pcb_extract`
 - **PCB Editor (live):** `allegro_launch`, `allegro_open_board`, `allegro_skill`, `allegro_dialogs`, `allegro_answer_dialog`
 
-Not available: placing parts or drawing wires (see below), Capture DRC.
+Not available: placing parts or drawing wires (see below), Capture DRC (not attempted).
 
 ## Notes from bring-up (OrCAD 25.1 P001)
 
@@ -47,8 +47,11 @@ Not available: placing parts or drawing wires (see below), Capture DRC.
 - `SelectPMItem` + `OPage` (returning 0) on the legacy FULLADD sample was followed by a Capture crash 4 out of 4 times (paced 4 s apart, and with the eval deferred out of the socket callback; the Cadence Login window was open each time). The cause is not isolated, so UI placement (`OPage`, `PlacePart`, `PlaceWire`) is not exposed as a tool; the typed tools use the Dbo database API.
 - Parts and properties are per instance: a multi-part package (U1A, U1B) is two instances with reference U1, and hierarchical blocks are listed as parts.
 - In a hierarchical design every occurrence (U4A in the second use of a schematic) carries its own property values, and the netlister reads those. Setting `PCB Footprint` on the instances alone left pstswp reporting it missing; `capture_set_part_property` therefore sets instances and occurrences.
-- Placing through the Dbo API (`DboPage::NewPlacedInst` from `Discrete.olb`, `NewWireScalar`) creates the objects in memory, but `DboSession_SaveDesign` did not write them (file unchanged, gone after reopening), and pins of new wires did not join nets in memory. `ExpandSubTreeOccurrences` on the root, tried to give new parts occurrences, reset the annotation of the second hierarchy block (U3C became U3A). No placement tool is shipped.
-- Capture's `DboTclBom_GetBOMJSON` crashed Capture; `capture_bom` is built from the pstswp netlist instead. `CloseProject` through the bridge also made Capture exit.
+- Placing through the Dbo API (`DboPage::NewPlacedInst` from `Discrete.olb`, `NewWireScalar`) creates the objects in memory, but after `DboSession_SaveDesign` and reopening they are not on the page (the instance name and property strings are in the file, the page lists only the old parts), and pins of new wires did not join nets in memory. `ExpandSubTreeOccurrences` on the root, tried to give new parts occurrences, reset the annotation of the second hierarchy block (U3C became U3A). No placement tool is shipped.
+- A probe of `DboTclBom_GetBOMJSON` (four argument variants in one call, one of them a plain string where a std::string pointer was expected) crashed Capture; cause not isolated. `capture_bom` is built from the pstswp netlist instead. `CloseProject` made Capture exit once, after discarding edits that included the occurrence expansion below.
+- Opening the PSpice sample `lowpass.opj` through the bridge crashed Capture three times, from a Korean-named and from an ASCII path, so the path is not the cause. `capture_netlist` / `capture_bom` on the same design in the Korean-named folder worked.
+- pstswp arguments were not taken from a Cadence source; `-l 31` is assumed to be the net-name length limit Capture uses by default (`long_names` passes 255).
+- Capture DRC was not attempted.
 - Started as a child of the MCP server, Capture and PCB Editor exited when the MCP client shut the server down. They are now started through WMI (`Win32_Process.Create`) and run independently.
 - After a crash, Capture's next start asks "did not launch properly" (No), then shows a crash report (Close) and exits; `capture_launch` answers both and starts it again. It also opens the requested design through the bridge, since Capture ignored a design given on its command line.
 - `axlOpenDesign` called inside the SKILL bridge's poll callback made PCB Editor exit; `allegro_open_board` runs it from a one-shot `axlUIWTimerAdd` timer instead.

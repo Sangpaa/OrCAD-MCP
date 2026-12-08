@@ -231,6 +231,7 @@ proc ::orcadMcp::api::setPartProperty {path ref name value} {
 proc ::orcadMcp::api::occList {occ} {
     set st [DboState]
     set out {}
+    if {$occ eq "NULL" || $occ eq ""} { return {} }
     set it [$occ NewChildrenIter $st $::IterDefs_INSTS]
     set c [$it NextOccurrence $st]
     while {$c ne "NULL"} {

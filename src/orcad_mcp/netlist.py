@@ -17,7 +17,7 @@ from .errors import OrcadError
 
 
 def generate(design: str, out_dir: str | None = None, footprint_prop: str = "PCB Footprint",
-             timeout: float = 600) -> dict:
+             timeout: float = 600, long_names: bool = False) -> dict:
     dsn = Path(design).resolve()
     if dsn.suffix.lower() == ".opj":
         cands = list(dsn.parent.glob("*.dsn")) + list(dsn.parent.glob("*.DSN"))
@@ -32,7 +32,7 @@ def generate(design: str, out_dir: str | None = None, footprint_prop: str = "PCB
         (out / f).unlink(missing_ok=True)
     cfg = cadence.install_root() / "tools" / "capture" / "allegro.cfg"
     cmd = [str(cadence.tool("pstswp")), "-pst", "-d", str(dsn), "-n", str(out), "-c", str(cfg),
-           "-v", "3", "-l", "31", "-s", "", "-j", footprint_prop, "-hpath", "HPathForCollision"]
+           "-v", "3", "-l", "255" if long_names else "31", "-s", "", "-j", footprint_prop, "-hpath", "HPathForCollision"]
     t0 = time.time()
     p = subprocess.run(cmd, env=cadence.env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                        errors="replace", timeout=timeout)
