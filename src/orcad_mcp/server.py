@@ -1,0 +1,316 @@
+"""OrCAD MCP server: Capture (live, Tcl bridge), PSpice (batch), PCB Editor (batch reports + live SKILL bridge)."""
+
+import argparse
+import functools
+import json
+import sys
+from importlib import resources
+
+import anyio
+from mcp.server.fastmcp import FastMCP
+
+from . import allegro, apidocs, cadence, capture, pcb, pspice, winutil
+from .errors import OrcadError
+
+INSTRUCTIONS = """Drives Cadence OrCAD 25.1 on this PC.
+
+Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge that Capture loads at startup.
+- First use: orcad_install_bridges, then capture_launch (licence checkout takes 1-3 minutes).
+- Read: capture_design_info, capture_list_parts, capture_list_nets (active design, or design=<path to .dsn>).
+- Edit: capture_set_part_property, then capture_save_design. Anything else: capture_tcl with the Capture Tcl API;
+  look commands up first with capture_api_search (Dbo database API, snippets, PSpice commands).
+- Avoid Capture's page/placement UI commands (OPage, PlacePart, ...) through capture_tcl: in testing on 25.1 P001,
+  SelectPMItem + OPage (which returned 0) was followed by a Capture crash four times out of four (legacy FULLADD
+  sample, Cadence Login window open). Cause not isolated. Prefer the Dbo database API.
+- After a crash or kill, Capture's next start shows "Capture Custom Launch" (answer No) and then a crash report
+  ("This application has quit unexpectedly": Close; Capture then exits) - launch once more after that.
+- A modal dialog holds every call: the error names it; answer with capture_answer_dialog.
+
+PSpice: pspice_simulate runs psp_cmd on netlist text or a .cir (each run checks out a licence, ~100 s here);
+pspice_waveform reads traces from the resulting .csd (mag/db/phase, decimated or at given x values).
+
+PCB Editor: pcb_read_board / pcb_report / pcb_extract read a .brd in batch (no GUI, ~30 s per call).
+allegro_skill evaluates SKILL in a running PCB Editor (allegro_launch; bridge loaded from allegro.ilinit).
+"""
+
+mcp = FastMCP("orcad-mcp", instructions=INSTRUCTIONS)
+_register = mcp.tool
+
+
+def _threaded_tool():
+    """Register a sync tool so it runs in a worker thread: PSpice and extracta calls take minutes
+    and would otherwise block the server's event loop (and with it every other request)."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        return _register()(wrapper)
+    return deco
+
+
+mcp.tool = _threaded_tool
+
+
+def _ok(data) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=1, default=str)
+
+
+def _run(fn, *a, **k) -> str:
+    try:
+        return _ok(fn(*a, **k))
+    except OrcadError as e:
+        return _ok({"ok": False, "error": str(e)})
+
+
+# ------------------------------------------------------------------ setup
+@mcp.tool()
+def orcad_status() -> str:
+    """Install location, bridge install state, and whether Capture / PCB Editor are running and reachable."""
+    def f():
+        out = {"install_root": str(cadence.install_root()), "release": cadence.release(),
+               "cadence_home": str(cadence.cadence_home()),
+               "capture_bridge": capture.install_status(), "allegro_bridge": allegro.install_status(),
+               "capture_pids": winutil.pids_of("Capture.exe"), "allegro_pids": allegro.allegro_pids()}
+        try:
+            out["capture"] = capture.tcl_json("::orcadMcp::api::status", 10)
+        except OrcadError as e:
+            out["capture"] = {"reachable": False, "why": str(e)}
+        if out["allegro_pids"]:
+            try:
+                out["allegro"] = {"design": allegro.skill("axlCurrentDesign()", 10)}
+            except OrcadError as e:
+                out["allegro"] = {"reachable": False, "why": str(e)}
+        return out
+    return _run(f)
+
+
+@mcp.tool()
+def orcad_install_bridges() -> str:
+    """Install (or refresh) the Capture Tcl bridge and the PCB Editor SKILL bridge for this user.
+    Writes only under %HOME%/cdssetup and %HOME%/pcbenv (not the Cadence install). Takes effect at the next start
+    of each program; a running Capture can pick it up with capture_reload_bridge."""
+    return _run(lambda: {"capture": capture.install(), "allegro": allegro.install()})
+
+
+@mcp.tool()
+def orcad_uninstall_bridges() -> str:
+    """Remove both bridges (autoload stub, bridge files, allegro.ilinit lines added by this server)."""
+    return _run(lambda: {"capture": capture.uninstall(), "allegro": allegro.uninstall()})
+
+
+# ------------------------------------------------------------------ Capture
+@mcp.tool()
+def capture_launch(design: str = "", wait_s: int = 240) -> str:
+    """Start Capture (optionally opening a .opj/.dsn) and wait until its bridge answers.
+    Stops early and lists the dialog if Capture waits on one (crash-recovery prompt, licence choice)."""
+    return _run(capture.launch, design or None, wait_s)
+
+
+@mcp.tool()
+def capture_status() -> str:
+    """Capture version, active design and document, as seen through the bridge."""
+    return _run(capture.tcl_json, "::orcadMcp::api::status", 20)
+
+
+@mcp.tool()
+def capture_dialogs() -> str:
+    """Dialogs Capture shows right now (title, texts, buttons). A modal one blocks every bridge call."""
+    def f():
+        pid = capture.capture_pid()
+        if not pid:
+            raise OrcadError("Capture is not running")
+        return [{k: d.get(k) for k in ("title", "texts", "buttons", "enabled")} for d in winutil.dialogs(pid)]
+    return _run(f)
+
+
+@mcp.tool()
+def capture_answer_dialog(button: str, title: str = "") -> str:
+    """Press a button (by caption, e.g. 'OK', 'No', 'Close') on a Capture dialog, optionally the one whose title contains title."""
+    def f():
+        pid = capture.capture_pid()
+        if not pid:
+            raise OrcadError("Capture is not running")
+        return winutil.click(pid, button, title or None)
+    return _run(f)
+
+
+@mcp.tool()
+def capture_open_design(path: str) -> str:
+    """Open a Capture project (.opj) or design (.dsn) in the running Capture's GUI and make it active."""
+    q = capture.tcl_quote(str(path))
+    return _run(lambda: {"opened": capture.tcl(f"Open {q}", 120) , "status": capture.tcl_json("::orcadMcp::api::status", 20)})
+
+
+@mcp.tool()
+def capture_design_info(design: str = "") -> str:
+    """Schematics and pages of the active design (or design=<path to .dsn>): part and wire counts, page size."""
+    return _run(capture.tcl_json, f"::orcadMcp::api::designInfo {capture.tcl_quote(design)}", 60)
+
+
+@mcp.tool()
+def capture_list_parts(design: str = "", with_properties: bool = False, with_pins: bool = False) -> str:
+    """Placed parts per page: reference, value, source part/library, footprint, location (inches), rotation.
+    with_properties adds every effective property; with_pins adds each pin's number, name and net."""
+    return _run(capture.tcl_json,
+                f"::orcadMcp::api::listParts {capture.tcl_quote(design)} {int(with_properties)} {int(with_pins)}", 120)
+
+
+@mcp.tool()
+def capture_list_nets(design: str = "") -> str:
+    """Schematic-level connectivity: each net (per schematic) with its pins (REF.PIN), plus unconnected pins."""
+    return _run(capture.tcl_json, f"::orcadMcp::api::listNets {capture.tcl_quote(design)}", 120)
+
+
+@mcp.tool()
+def capture_set_part_property(ref: str, name: str, value: str, design: str = "") -> str:
+    """Set a property (e.g. 'PCB Footprint', 'Value') on every part instance whose reference is ref.
+    Not saved until capture_save_design."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::setPartProperty {q(design)} {q(ref)} {q(name)} {q(value)}", 60)
+
+
+@mcp.tool()
+def capture_save_design(design: str = "") -> str:
+    """Save the active design (or design=<path>) to disk."""
+    return _run(capture.tcl_json, f"::orcadMcp::api::saveDesign {capture.tcl_quote(design)}", 120)
+
+
+@mcp.tool()
+def capture_selection() -> str:
+    """The objects selected in Capture's schematic editor."""
+    return _run(capture.tcl_json, "::orcadMcp::api::selection", 20)
+
+
+@mcp.tool()
+def capture_tcl(script: str, timeout_s: int = 60) -> str:
+    """Evaluate Tcl in the running Capture (global level) and return the result string.
+    Use the Dbo database API (DboSession_*, $design NewViewsIter ...). Avoid page/placement UI commands
+    (OPage, PlacePart): an OPage sequence crashed Capture 25.1 in testing, losing unsaved work.
+    The current session is $::DboSession_s_pDboSession; GetActivePMDesign gives the active design."""
+    return _run(lambda: {"result": capture.tcl(script, timeout_s)})
+
+
+@mcp.tool()
+def capture_api_search(query: str, source: str = "all", limit: int = 15) -> str:
+    """Search the Capture Tcl API reference shipped with OrCAD. source: all | database | snippets | pspice.
+    All words must match (method name or description)."""
+    return _run(apidocs.search, query, source, limit)
+
+
+@mcp.tool()
+def capture_reload_bridge() -> str:
+    """Re-copy the bridge files and reload capture_api.tcl in the running Capture (after an upgrade)."""
+    def f():
+        capture.install()
+        return {"reloaded": capture.tcl("::orcadMcp::reload", 20)}
+    return _run(f)
+
+
+# ------------------------------------------------------------------ PSpice
+@mcp.tool()
+def pspice_simulate(netlist: str = "", cir_path: str = "", name: str = "circuit", timeout_s: int = 900) -> str:
+    """Run PSpice in batch on SPICE netlist text (saved as <name>.cir in a work folder) or an existing .cir.
+    .PROBE is forced to .PROBE/CSDF so results are readable with pspice_waveform. Returns errors, warnings,
+    and the analyses with their trace names. Expect ~100 s of licence checkout per run."""
+    return _run(pspice.simulate, netlist or None, cir_path or None, name, timeout_s)
+
+
+@mcp.tool()
+def pspice_waveform(csd: str, traces: list[str], analysis: str = "", form: str = "mag",
+                    max_points: int = 200, at: list[float] | None = None) -> str:
+    """Trace values from a PSpice .csd file. analysis: substring like 'AC' or 'Transient' (first section by default).
+    form: mag | db | phase | real | imag. at: x values (s or Hz) to interpolate at instead of returning the curve."""
+    return _run(pspice.waveform, csd, traces, analysis or None, form, max_points, at)
+
+
+# ------------------------------------------------------------------ PCB (batch)
+@mcp.tool()
+def pcb_read_board(board: str, section: str = "summary") -> str:
+    """Read a PCB Editor .brd without the GUI (extracta). section: summary | components | nets | all.
+    summary: board header, counts, unrouted/unplaced hints; nets include etch length, vias and pins."""
+    def f():
+        d = pcb.read_board(board)
+        if section == "components":
+            return d["components"]
+        if section == "nets":
+            return {"nets": d["nets"], "unconnected_pins": d["unconnected_pins"]}
+        if section == "all":
+            return d
+        return {"board": d["board"], "components": len(d["components"]),
+                "unplaced": [c["refdes"] for c in d["components"] if not c["placed"]],
+                "nets": len(d["nets"]), "nets_without_etch": [n["name"] for n in d["nets"]
+                                                               if n["etch_length"] in ("", 0, 0.0) and len(n["pins"]) > 1],
+                "unconnected_pins": len(d["unconnected_pins"])}
+    return _run(f)
+
+
+@mcp.tool()
+def pcb_report(board: str, code: str, max_chars: int = 20000) -> str:
+    """A PCB Editor report as text (report.exe -v code), e.g. drc, bom, net, ucn (unconnected pins),
+    upc (unplaced), eln (etch length by net), sum (summary/dangling), x-section."""
+    def f():
+        t = pcb.report(board, code)
+        return {"code": code, "chars": len(t), "text": t[:max_chars], "truncated": len(t) > max_chars}
+    return _run(f)
+
+
+@mcp.tool()
+def pcb_extract(board: str, view: str, fields: list[str]) -> str:
+    """Raw extracta query: view (COMPONENT, COMPONENT_PIN, NET, SYMBOL, PADSTACK, LAYER, RAT_PIN, ...) and its fields
+    (see C:/Cadence/SPB_25.1/share/pcb/text/views/*.txt for names). Returns header and rows."""
+    def f():
+        (hdr, rows), = pcb.extract(board, [[view, *fields]])
+        return {"header": hdr, "rows": rows[:5000], "total": len(rows)}
+    return _run(f)
+
+
+# ------------------------------------------------------------------ PCB Editor (live)
+@mcp.tool()
+def allegro_launch(board: str = "", wait_s: int = 300) -> str:
+    """Start PCB Editor (optionally opening a .brd) and wait for its SKILL bridge. To switch boards, exit PCB Editor
+    (allegro_skill('axlShell("exit")'), which never replies) and launch again: axlOpenDesign from the bridge
+    made PCB Editor exit in testing."""
+    return _run(allegro.launch, board or None, wait_s)
+
+
+@mcp.tool()
+def allegro_skill(code: str, timeout_s: int = 60) -> str:
+    """Evaluate SKILL in the running PCB Editor; returns the value printed with %L.
+    E.g. axlCurrentDesign(), axlDBGetDesign()->components, axlShell("zoom fit")."""
+    return _run(lambda: {"result": allegro.skill(code, timeout_s)})
+
+
+@mcp.tool()
+def allegro_dialogs() -> str:
+    """Dialogs PCB Editor shows right now."""
+    return _run(lambda: [{k: d.get(k) for k in ("title", "texts", "buttons")}
+                         for p in allegro.allegro_pids() for d in winutil.dialogs(p)])
+
+
+@mcp.tool()
+def allegro_answer_dialog(button: str, title: str = "") -> str:
+    """Press a button on a PCB Editor dialog by caption."""
+    def f():
+        pids = allegro.allegro_pids()
+        if not pids:
+            raise OrcadError("PCB Editor is not running")
+        return winutil.click(pids[0], button, title or None)
+    return _run(f)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="orcad-mcp")
+    ap.add_argument("--install", action="store_true", help="install the Capture and PCB Editor bridges and exit")
+    ap.add_argument("--uninstall", action="store_true", help="remove the bridges and exit")
+    a = ap.parse_args()
+    if a.install:
+        print(_ok({"capture": capture.install(), "allegro": allegro.install()}))
+        return
+    if a.uninstall:
+        print(_ok({"capture": capture.uninstall(), "allegro": allegro.uninstall()}))
+        return
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

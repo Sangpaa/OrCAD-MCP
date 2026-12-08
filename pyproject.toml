@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orcad-mcp"
+version = "0.1.0"
+description = "MCP server for Cadence OrCAD 25.1: drives a running Capture over a localhost Tcl bridge, runs PSpice and reads PCB Editor boards."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pywin32>=306; sys_platform == 'win32'",
+    "mcp>=1.26,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+orcad-mcp = "orcad_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+orcad_mcp = ["tcl/*.tcl", "skill/*.il", "guide.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["orcad: integration test that needs OrCAD (and for Capture tests a running Capture)"]
