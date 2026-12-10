@@ -49,6 +49,10 @@ def generate(design: str, out_dir: str | None = None, footprint_prop: str = "PCB
             res["hint"] = ("pins wired with the drawing tools went missing from pstxnet.dat. Seen when a schematic "
                            "has 2+ pages drawn through the tools: pstswp kept one page's nets. Put the circuit on "
                            "one page (capture_new_design) and netlist again.")
+        if any("SPCODD-434" in e or "SPCODD-409" in e for e in errors):
+            res["hint"] = ("a pin name pstswp cannot parse, typically a vendor symbol's leading apostrophe ('+IN, "
+                           "'-IN from Ultra Librarian): run capture_fix_library_pin_names on the library, then "
+                           "replace the placed parts (the design keeps its own copy of the symbol).")
         if any("ORCAP-36071" in e for e in errors):
             res["hint"] = (f"'{footprint_prop}' values may not contain '.' (e.g. IC_SOP8_3X3_0.65): rename the "
                            "footprint (0P65) in the part or with capture_set_part_property, and in the PCB library.")

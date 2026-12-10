@@ -33,9 +33,32 @@ proc ::orcadMcp::api::design {path} {
         if {$d eq "NULL" || $d eq ""} { error "no active design in Capture: open one (capture_open_design) or pass design=<path to .dsn>" }
         return $d
     }
+    if {![file exists $path]} {
+        set dropped [dropStaleDesign $path]
+        error "no design file at $path[expr {$dropped ? { (Capture still held a copy of the deleted file; it was dropped from the session)} : {}}]"
+    }
     set d [DboSession_GetDesignAndSchematics $::DboSession_s_pDboSession [DboTclHelper_sMakeCString $path] $st]
     if {$d eq "NULL" || $d eq ""} { error "could not open design $path" }
     return $d
+}
+
+# A design stays in the Dbo session after its .dsn is deleted from disk; creating or opening that path again then
+# fails ("could not open design"). Drop such a copy; returns 1 if one was dropped.
+proc ::orcadMcp::api::dropStaleDesign {path} {
+    set st [DboState]
+    set s $::DboSession_s_pDboSession
+    DboSession -this $s
+    set want [string tolower [file normalize $path]]
+    set hit {}
+    set it [$s NewDesignsIter $st]
+    set d [$it NextDesign $st]
+    while {$d ne "NULL"} {
+        if {[string tolower [file normalize [getName $d]]] eq $want} { lappend hit $d }
+        set d [$it NextDesign $st]
+    }
+    delete_DboSessionDesignsIter $it
+    foreach d $hit { $s RemoveDesign $d }
+    expr {[llength $hit] > 0}
 }
 
 # Calls body for every page: vars sch (name), pg (page object), pgName
@@ -381,7 +404,7 @@ proc ::orcadMcp::api::partPins {path ref} {
     if {$out eq ""} { error "no part with reference $ref" }
     ja $out
 }
-proc ::orcadMcp::api::placePart {path lib part ref x y rot mirror unit schName pageName props} {
+proc ::orcadMcp::api::placePart {path lib part ref x y rot mirror unit schName pageName props {allowTouching 0}} {
     set st [DboState]
     set d [design $path]
     lassign [findPage $d $schName $pageName] sch pn pg
@@ -401,6 +424,14 @@ proc ::orcadMcp::api::placePart {path lib part ref x y rot mirror unit schName p
     if {$inst eq "NULL" || [$st OK] != 1} { error "NewPlacedInst failed" }
     if {$ref ne ""} { $inst SetReference [DboTclHelper_sMakeCString $ref] }
     foreach {k v} $props { $inst SetEffectivePropStringValue [DboTclHelper_sMakeCString $k] [DboTclHelper_sMakeCString $v] }
+    if {!$allowTouching} {
+        # a pin placed on a wire or on another pin joins that net silently
+        set t [placedTouches $pg $inst]
+        if {[llength $t]} {
+            $pg DeletePartInst $inst
+            error "part not placed: its pins would connect to [join $t {; }]. Move it, or pass allow_touching to connect them on purpose."
+        }
+    }
     savePage $d $sch $pg
     set c [cstr]; $inst GetName $c
     jo ref [js [instRef $inst]] instance [js [str $c]] schematic [js $sch] page [js $pn] pins [pinInfo $inst $upi] saved false
@@ -645,6 +676,38 @@ proc ::orcadMcp::api::pageWires {pg} {
     delete_DboPageWiresIter $it
     return $out
 }
+# What the pins of a just-placed instance land on: existing wires, or other pins / power symbols.
+proc ::orcadMcp::api::placedTouches {pg inst} {
+    set st [DboState]
+    set upi [$pg GetDocUnitsPerInch]
+    set r [instRef $inst]
+    set own {}
+    set it [$inst NewPinsIter $st]
+    set p [$it NextPin $st]
+    while {$p ne "NULL"} {
+        set a [cstr]; $p GetPinNumber $a
+        set h [$p GetOffsetHotSpot $st]
+        lappend own [list "$r.[str $a]" [DboTclHelper_sGetCPointX $h] [DboTclHelper_sGetCPointY $h]]
+        set p [$it NextPin $st]
+    }
+    delete_DboPartInstPinsIter $it
+    set others {}
+    foreach h [pageHotspots $pg] { if {[lsearch -exact $own $h] < 0} { lappend others $h } }
+    set ws [pageWires $pg]
+    set out {}
+    foreach o $own {
+        lassign $o name px py
+        foreach h $others {
+            lassign $h hn hx hy
+            if {$hx == $px && $hy == $py} { lappend out "$hn (at $name)" }
+        }
+        foreach w $ws {
+            lassign $w a b c e
+            if {[onSeg $px $py $a $b $c $e]} { lappend out "a wire at [expr {$px/$upi}],[expr {$py/$upi}] (at $name)" }
+        }
+    }
+    lsort -unique $out
+}
 proc ::orcadMcp::api::onSeg {px py x1 y1 x2 y2} {
     expr {($x1 == $x2 && $px == $x1 && $py >= min($y1,$y2) && $py <= max($y1,$y2)) ||
           ($y1 == $y2 && $py == $y1 && $px >= min($x1,$x2) && $px <= max($x1,$x2))}
@@ -768,6 +831,7 @@ proc ::orcadMcp::api::newDesign {path widthIn heightIn} {
     set path [file normalize $path]
     if {[file exists $path]} { error "$path exists: open it with design=<path>, or choose a new name" }
     file mkdir [file dirname $path]
+    dropStaleDesign $path
     set s $::DboSession_s_pDboSession
     set d [DboSession_CreateDesign $s [DboTclHelper_sMakeCString $path] $st]
     if {$d eq "NULL" || [$st OK] != 1} { error "CreateDesign failed for $path" }
@@ -879,4 +943,43 @@ proc ::orcadMcp::api::pageCounts {path} {
     set parts {}
     foreach {k v} $o { lappend parts "$k: $v" }
     return "\{[join $parts {, }]\}"
+}
+
+# Vendor symbols (Ultra Librarian) can name pins with a leading apostrophe ('+IN, '-IN) so Capture keeps the
+# sign; pstswp then fails (SPCODD-434 "Offset must be an integer number", SPCODD-409). Strip it in every part.
+proc ::orcadMcp::api::cleanPinNames {lib} {
+    set st [DboState]
+    set s $::DboSession_s_pDboSession
+    set path [libPath $lib]
+    set wasOpen [expr {[DboSession_GetOpenLib $s [DboTclHelper_sMakeCString $path] $st] ne "NULL"}]
+    set l [openLib $lib]
+    set changed {}
+    set pkgs {}
+    set names {}
+    set it [$l NewPartsIter $st]
+    set o [$it Next $st]
+    while {$o ne "NULL"} { set c [cstr]; $o GetName $c; lappend names [str $c]; set o [$it Next $st] }
+    foreach partName $names {
+        set lp [$l GetPart [DboTclHelper_sMakeCString $partName] $st]
+        if {$lp eq "NULL"} continue
+        set qi [$lp NewPinsIter $st]
+        set p [$qi NextPin $st]
+        while {$p ne "NULL"} {
+            set c [cstr]; $p GetPinName $c; set nm [str $c]
+            if {[string index $nm 0] eq "'"} {
+                set new [string range $nm 1 end]
+                $p SetPinName [DboTclHelper_sMakeCString $new]
+                lappend changed "$partName: $nm -> $new"
+                lappend pkgs [lindex [split $partName .] 0]
+            }
+            set p [$qi NextPin $st]
+        }
+    }
+    foreach pn [lsort -unique $pkgs] {
+        set pkg [$l GetPackage [DboTclHelper_sMakeCString $pn] $st]
+        if {$pkg ne "NULL"} { $l SavePackageAll $pkg }
+    }
+    if {[llength $changed]} { DboSession_SaveLib $s $l }
+    if {!$wasOpen} { DboSession_RemoveLib $s $l }
+    jo library [js $path] renamed [jsa $changed]
 }
