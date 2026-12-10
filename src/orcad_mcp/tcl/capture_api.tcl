@@ -757,3 +757,126 @@ proc ::orcadMcp::api::refreshOccurrences {path} {
     catch {$d MarkModified}
     jo blocks [llength $blocks] restored $restored new_occurrences [ja $new]
 }
+
+
+# ---------- new designs and library parts ----------
+# A design with ONE schematic and ONE page. Drawing tools on several pages of one schematic produced
+# designs whose netlist (pstswp) kept only one page's nets (SPCODD-228 / SPCODD-53), so one big page is the
+# supported layout. Pages made with DboSchematic::NewPage are 0 x 0 until SetPageWidth/Height (mils).
+proc ::orcadMcp::api::newDesign {path widthIn heightIn} {
+    set st [DboState]
+    set path [file normalize $path]
+    if {[file exists $path]} { error "$path exists: open it with design=<path>, or choose a new name" }
+    file mkdir [file dirname $path]
+    set s $::DboSession_s_pDboSession
+    set d [DboSession_CreateDesign $s [DboTclHelper_sMakeCString $path] $st]
+    if {$d eq "NULL" || [$st OK] != 1} { error "CreateDesign failed for $path" }
+    set sch [$d NewSchematic [DboTclHelper_sMakeCString SCHEMATIC1] $st]
+    if {$sch eq "NULL" || [$st OK] != 1} { error "NewSchematic failed" }
+    set pg [$sch NewPage $st [DboTclHelper_sMakeCString PAGE1]]
+    if {$pg eq "NULL" || [$st OK] != 1} { error "NewPage failed" }
+    $pg SetPageWidth [expr {int(round($widthIn * 1000))}]
+    $pg SetPageHeight [expr {int(round($heightIn * 1000))}]
+    DboSchematic_SavePage $sch $pg
+    $d SetRoot $sch
+    $d SaveSchematic $sch
+    set s2 [DboSession_SaveDesign $s $d]
+    if {[$s2 OK] != 1} { error "SaveDesign failed for $path" }
+    jo design [js $path] schematic [js SCHEMATIC1] page [js PAGE1] width_in [jnum $widthIn] height_in [jnum $heightIn]
+}
+
+# A single-section part: a box with pinsL down the left and pinsR down the right edge (0.1 in pitch), every pin
+# passive, PCB Footprint on the package. Pins are lists of {number name}. Follows Cadence's own Dbo recipe
+# (capPSpiceModelApp ... MdlANDSymbolCreate.tcl) without its "exit" on failure, which would quit Capture.
+proc ::orcadMcp::api::createPart {lib name ref footprint pinsL pinsR bodyW} {
+    set st [DboState]
+    set s $::DboSession_s_pDboSession
+    set path [file normalize $lib]
+    if {[file extension $path] eq ""} { append path .olb }
+    set cpath [DboTclHelper_sMakeCString $path]
+    set l [DboSession_GetOpenLib $s $cpath $st]
+    set wasOpen [expr {$l ne "NULL"}]
+    if {!$wasOpen} {
+        if {[file exists $path]} { set l [DboSession_GetLib $s $cpath $st] } else { file mkdir [file dirname $path]; set l [DboSession_CreateLib $s $cpath $st] }
+    }
+    if {$l eq "NULL" || [$st OK] != 1} { error "could not open or create library $path" }
+    if {[string first . $footprint] >= 0} {
+        if {!$wasOpen} { DboSession_RemoveLib $s $l }
+        error "footprint '$footprint' contains '.', which the PCB Editor netlist refuses (ORCAP-36071); use e.g. [string map {. P} $footprint]"
+    }
+    if {[$l PackageExists [DboTclHelper_sMakeCString $name] $st]} { error "package '$name' already exists in $path" }
+    set seen {}
+    foreach p [concat $pinsL $pinsR] {
+        set n [lindex $p 0]
+        if {$n eq "" || [llength $p] < 2} { error "pin '$p': give {number name}" }
+        if {[lsearch -exact $seen $n] >= 0} { error "pin number $n used twice" }
+        lappend seen $n
+    }
+    set pkg [$l NewPackage [DboTclHelper_sMakeCString $name] $st]
+    if {$pkg eq "NULL" || [$st OK] != 1} { error "NewPackage failed" }
+    $pkg SetReferenceTemplate [DboTclHelper_sMakeCString $ref]
+    $pkg SetPCBLib [DboTclHelper_sMakeCString ""]
+    $pkg SetPCBFootprint [DboTclHelper_sMakeCString $footprint]
+    set cell [$l NewCell [DboTclHelper_sMakeCString $name] $st]
+    set sym [$l NewPart [DboTclHelper_sMakeCString "$name.Normal"] $st]
+    if {$cell eq "NULL" || $sym eq "NULL"} { error "NewCell/NewPart failed" }
+    $cell AddPart $sym
+    set n [expr {max([llength $pinsL], [llength $pinsR])}]
+    set h [expr {($n + 1) * 10}]
+    $sym SetBoundingBox [DboTclHelper_sMakeCRect 0 0 $bodyW $h]
+    $sym SetReference [DboTclHelper_sMakeCString $ref]
+    $sym SetCellPtr $cell
+    $sym SetPackagePtr $pkg
+    $sym SetColor 48
+    $sym SetPinNumbersAreVisible 1
+    $sym SetPinNamesAreVisible 1
+    $sym SetPinNamesAreRotated 1
+    $sym SetPartValue [DboTclHelper_sMakeCString $name]
+    set f [DboTclHelper_sMakeLOGFONT {Arial} -10 0 0 0 400 0 0 0 0 7 0 1 16]
+    foreach {pn px py} [list {Part Reference} 0 -12 Value 0 [expr {$h + 2}]] {
+        set dp [$sym NewDisplayProp $st [DboTclHelper_sMakeCString $pn] [DboTclHelper_sMakeCPoint $px $py] 0 $f 48]
+        $dp SetDisplayType 1
+    }
+    foreach {a b c e} [list 0 0 $bodyW 0  $bodyW 0 $bodyW $h  $bodyW $h 0 $h  0 $h 0 0] {
+        $sym NewLine $st [DboTclHelper_sMakeCPoint $a $b] [DboTclHelper_sMakeCPoint $c $e] 0 0
+    }
+    set pos 0
+    set nums {}
+    foreach side {L R} pins [list $pinsL $pinsR] {
+        set i 1
+        foreach p $pins {
+            lassign $p num pname
+            set y [expr {$i * 10}]
+            if {$side eq "L"} { set x0 0; set x1 -10 } else { set x0 $bodyW; set x1 [expr {$bodyW + 10}] }
+            # type 4 = passive: power/output pin types left some wired pins out of the pstswp netlist in testing
+            set pin [$sym NewSymbolPinScalar $st [DboTclHelper_sMakeCString $pname] 4 [DboTclHelper_sMakeCPoint $x0 $y] [DboTclHelper_sMakeCPoint $x1 $y] 1 $pos]
+            if {$pin eq "NULL" || [$st OK] != 1} { error "pin $num failed" }
+            $pin SetIsLong 0
+            $pin SetIsNumberVisible 1
+            $pin SetIsGlobal 0
+            lappend nums $num $pos
+            incr pos; incr i
+        }
+    }
+    set dev [$pkg NewDevice [DboTclHelper_sMakeCString ""] 0 $cell $st]
+    if {$dev eq "NULL" || [$st OK] != 1} { error "NewDevice failed" }
+    foreach {num p} $nums { $dev NewPinNumber [DboTclHelper_sMakeCString $num] [DboTclHelper_sMakeInt $p] }
+    set s1 [$l SavePackageAll $pkg]
+    if {[$s1 OK] != 1} { error "SavePackageAll failed" }
+    set s2 [DboSession_SaveLib $s $l]
+    if {[$s2 OK] != 1} { error "SaveLib failed for $path" }
+    if {!$wasOpen} { DboSession_RemoveLib $s $l }
+    jo library [js $path] part [js $name] reference [js $ref] footprint [js $footprint] pins $pos
+}
+
+# Number of pages in each schematic of a design ({name count ...}), for the multi-page warning.
+proc ::orcadMcp::api::pageCounts {path} {
+    set d [design $path]
+    array set c {}
+    forPages $d sch pg pgName { if {[info exists c($sch)]} { incr c($sch) } else { set c($sch) 1 } }
+    set o {}
+    foreach s [array names c] { lappend o [js $s] $c($s) }
+    set parts {}
+    foreach {k v} $o { lappend parts "$k: $v" }
+    return "\{[join $parts {, }]\}"
+}
