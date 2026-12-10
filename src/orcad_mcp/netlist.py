@@ -45,6 +45,13 @@ def generate(design: str, out_dir: str | None = None, footprint_prop: str = "PCB
     if not res["ok"]:
         if not errors:
             res["log"] = log[-3000:]
+        if any("SPCODD-228" in e or "SPCODD-53" in e for e in errors):
+            res["hint"] = ("pins wired with the drawing tools went missing from pstxnet.dat. Seen when a schematic "
+                           "has 2+ pages drawn through the tools: pstswp kept one page's nets. Put the circuit on "
+                           "one page (capture_new_design) and netlist again.")
+        if any("ORCAP-36071" in e for e in errors):
+            res["hint"] = (f"'{footprint_prop}' values may not contain '.' (e.g. IC_SOP8_3X3_0.65): rename the "
+                           "footprint (0P65) in the part or with capture_set_part_property, and in the PCB library.")
         if any("ORCAP-36002" in e for e in errors):
             res["hint"] = (f"parts lack '{footprint_prop}'. In a hierarchical design each occurrence (U4A, ...) "
                            "needs it: capture_set_part_property sets instances and occurrences; then save.")

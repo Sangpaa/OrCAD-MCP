@@ -26,6 +26,9 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
 - Netlist / BOM: capture_netlist and capture_bom run pstswp on the SAVED .dsn (no Capture needed): flat nets with
   pin numbers, and a grouped BOM. Every part needs a PCB Footprint.
 - Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
+- New work: capture_new_design makes a .dsn with ONE large page; capture_create_part adds a box symbol with
+  numbered pins and a PCB Footprint to a .olb (made if missing). Draw each design on a single page: drawing on
+  2+ pages of one schematic gave netlists that kept only one page's nets (the tools warn when that applies).
 - Draw: capture_list_library_parts -> capture_place_part (returns pin coordinates) -> capture_connect_pins /
   capture_add_wire, capture_add_power, capture_add_net_label, capture_delete_part -> capture_part_pins /
   capture_list_nets / capture_check_design to confirm the connections. These edit the database; an open page
@@ -47,6 +50,11 @@ PCB Editor: pcb_read_board / pcb_report / pcb_extract read a .brd in batch (no G
 allegro_launch / allegro_open_board / allegro_skill drive a running PCB Editor through a SKILL bridge
 (loaded from allegro.ilinit).
 """
+
+MULTI_PAGE_WARNING = (
+    "this schematic has several pages: designs drawn with these tools on 2+ pages of one schematic netlisted wrong "
+    "(pstswp kept one page's nets; SPCODD-228). Draw on one page (capture_new_design makes a large single-page "
+    "design) and check with capture_netlist.")
 
 mcp = FastMCP("orcad-mcp", instructions=INSTRUCTIONS)
 _register = mcp.tool
@@ -293,12 +301,45 @@ def capture_list_library_parts(library: str, pattern: str = "*") -> str:
     return _run(capture.tcl_json, f"::orcadMcp::api::libParts {q(library)} {q(pattern)}", 120)
 
 
+@mcp.tool()
+def capture_new_design(path: str, width_in: float = 44.0, height_in: float = 34.0) -> str:
+    """Create a new design (.dsn) with one schematic (SCHEMATIC1) and one page (PAGE1) of the given size in inches
+    (default 44 x 34, size E), saved at once; then draw with design=<path>. One page on purpose: designs drawn
+    with these tools on several pages of one schematic netlisted with only one page's nets. Refuses an existing
+    path. No .opj is written; netlist, BOM and the drawing tools work on the .dsn."""
+    q = capture.tcl_quote
+    return _run(capture.tcl_json, f"::orcadMcp::api::newDesign {q(path)} {float(width_in)} {float(height_in)}", 120)
+
+
+@mcp.tool()
+def capture_create_part(library: str, name: str, reference: str, footprint: str, pins_left: list[list[str]],
+                        pins_right: list[list[str]] | None = None, body_width_in: float = 0.6) -> str:
+    """Add a single-section part to a Capture library (.olb path; created if missing): a box with pins_left down
+    its left edge and pins_right down its right edge at 0.1 in pitch, each pin [number, name], all passive;
+    reference prefix ('U', 'J', ...) and PCB Footprint set on the package. Refuses a name already in the library.
+    Check the pin numbers after placing it (capture_place_part returns them) and with capture_netlist."""
+    q = capture.tcl_quote
+
+    def plist(pins):
+        return "[list " + " ".join("[list " + " ".join(q(str(x)) for x in p[:2]) + "]" for p in (pins or [])) + "]"
+    body = max(1, int(round(body_width_in * 100)))
+    return _run(capture.tcl_json, f"::orcadMcp::api::createPart {q(library)} {q(name)} {q(reference)} {q(footprint)} "
+                f"{plist(pins_left)} {plist(pins_right)} {body}", 120)
+
+
 def _edit(script: str, timeout: float, design: str, save: bool):
     """Run an editing command, then save the design so the file on disk, the netlist and Capture agree (an
     unsaved design leaves save prompts behind and is lost if Capture is terminated)."""
     res = capture.tcl_json(script, timeout)
     if save and isinstance(res, dict):
         res["saved"] = bool(capture.tcl_json(f"::orcadMcp::api::saveDesign {capture.tcl_quote(design)}", 120).get("saved"))
+    if isinstance(res, dict) and res.get("schematic"):
+        try:
+            counts = capture.tcl_json(f"::orcadMcp::api::pageCounts {capture.tcl_quote(design)}", 60)
+        except OrcadError:
+            counts = {}
+        if counts.get(res["schematic"], 1) > 1:
+            res["warning"] = MULTI_PAGE_WARNING
     return res
 
 
@@ -390,7 +431,8 @@ def capture_add_power(net: str, x_in: float, y_in: float, symbol: str = "", rota
 @mcp.tool()
 def capture_add_net_label(net: str, x_in: float, y_in: float, schematic: str = "", page: str = "",
                           design: str = "", save: bool = True) -> str:
-    """Name the wire passing through (x_in, y_in) (a net alias). Wires on one page with the same label are one net."""
+    """Name the wire passing through (x_in, y_in) (a net alias). Wires on one page with the same label are one net.
+    Keep the design on one page: labels across pages of one schematic did not netlist (see capture_new_design)."""
     q = capture.tcl_quote
     return _run(_edit, f"::orcadMcp::api::addNetLabel {q(design)} {q(net)} {float(x_in)} {float(y_in)} "
                 f"{q(schematic)} {q(page)}", 120, design, save)
