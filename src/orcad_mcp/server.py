@@ -27,7 +27,8 @@ Capture (schematics): talks to a RUNNING Capture through a localhost Tcl bridge 
   pin numbers, and a grouped BOM. Every part needs a PCB Footprint.
 - Anything else: capture_tcl with the Capture Tcl API; look commands up first with capture_api_search.
 - New work: capture_new_design makes a .dsn with ONE large page; capture_create_part adds a box symbol with
-  numbered pins and a PCB Footprint to a .olb (made if missing). Draw each design on a single page: drawing on
+  numbered pins and a PCB Footprint to a .olb (made if missing). Downloaded vendor libraries: run
+  capture_fix_library_pin_names first (Ultra Librarian's '+IN pin names break the netlist). Draw each design on a single page: drawing on
   2+ pages of one schematic gave netlists that kept only one page's nets (the tools warn when that applies).
 - Draw: capture_list_library_parts -> capture_place_part (returns pin coordinates) -> capture_connect_pins /
   capture_add_wire, capture_add_power, capture_add_net_label, capture_delete_part -> capture_part_pins /
@@ -327,6 +328,14 @@ def capture_create_part(library: str, name: str, reference: str, footprint: str,
                 f"{plist(pins_left)} {plist(pins_right)} {body}", 120)
 
 
+@mcp.tool()
+def capture_fix_library_pin_names(library: str) -> str:
+    """Strip a leading apostrophe from pin names in every part of a Capture library (.olb) and save it.
+    Vendor symbols (Ultra Librarian: '+IN, '-IN) carry it, and pstswp then fails with SPCODD-434 / SPCODD-409.
+    Run it on downloaded libraries before placing their parts; returns the renamed pins."""
+    return _run(capture.tcl_json, f"::orcadMcp::api::cleanPinNames {capture.tcl_quote(library)}", 120)
+
+
 def _edit(script: str, timeout: float, design: str, save: bool):
     """Run an editing command, then save the design so the file on disk, the netlist and Capture agree (an
     unsaved design leaves save prompts behind and is lost if Capture is terminated)."""
@@ -359,16 +368,21 @@ def _tcl_list(items) -> str:
 @mcp.tool()
 def capture_place_part(library: str, part: str, x_in: float, y_in: float, ref: str = "", rotation: int = 0,
                        mirror: bool = False, unit: int = 0, properties: dict[str, str] | None = None,
-                       schematic: str = "", page: str = "", design: str = "", save: bool = True) -> str:
+                       schematic: str = "", page: str = "", design: str = "", save: bool = True,
+                       allow_touching: bool = False) -> str:
     """Place a library part on a schematic page (database edit, no GUI): part is the package name ('R', '74LS08')
     or a view ('R.Normal'); x_in/y_in in inches from the page origin (top-left, y down); rotation 0/90/180/270;
     unit = section index for multi-part packages (0 = A). properties e.g. {"Value": "10k", "PCB Footprint": "0603"}.
     Returns the pins with their coordinates (wire to those). schematic/page are needed when the design has several.
+    Refused (nothing placed) when a pin would land on a wire or on another pin, which would join it to that net,
+    unless allow_touching. The origin is not the symbol's corner: pins can sit left of / above x_in, y_in (the
+    Discrete R and CAP are vertical at rotation 0), so leave room and use the returned coordinates.
     An open page window may not show it until reopened. Saved to disk unless save=False."""
     q = capture.tcl_quote
     props = [x for kv in (properties or {}).items() for x in kv]
     return _run(_edit, f"::orcadMcp::api::placePart {q(design)} {q(library)} {q(part)} {q(ref)} {float(x_in)} "
-                f"{float(y_in)} {int(rotation)} {1 if mirror else 0} {int(unit)} {q(schematic)} {q(page)} {_tcl_list(props)}", 120, design, save)
+                f"{float(y_in)} {int(rotation)} {1 if mirror else 0} {int(unit)} {q(schematic)} {q(page)} {_tcl_list(props)} "
+                f"{1 if allow_touching else 0}", 120, design, save)
 
 
 @mcp.tool()
