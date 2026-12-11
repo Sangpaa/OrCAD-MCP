@@ -61,6 +61,49 @@ proc ::orcadMcp::api::dropStaleDesign {path} {
     expr {[llength $hit] > 0}
 }
 
+# Every design in the Dbo session (GUI projects and ones opened with design=), with its modified flag.
+proc ::orcadMcp::api::sessionDesigns {} {
+    set st [DboState]
+    set s $::DboSession_s_pDboSession
+    DboSession -this $s
+    set out {}
+    set it [$s NewDesignsIter $st]
+    set d [$it NextDesign $st]
+    while {$d ne "NULL"} {
+        set m 0
+        catch { set m [$d IsModified] }
+        lappend out [jo path [js [getName $d]] modified [jbool $m]]
+        set d [$it NextDesign $st]
+    }
+    delete_DboSessionDesignsIter $it
+    ja $out
+}
+
+# Before closing Capture: save (save=1) the modified session designs, then drop every design that has no GUI
+# project window, so Capture has nothing of ours left to hold on exit. Returns {saved, released}.
+proc ::orcadMcp::api::releaseSession {save} {
+    set st [DboState]
+    set s $::DboSession_s_pDboSession
+    DboSession -this $s
+    set active ""
+    set a [GetActivePMDesign]
+    if {$a ne "NULL" && $a ne ""} { set active [string tolower [getName $a]] }
+    set all {}
+    set it [$s NewDesignsIter $st]
+    set d [$it NextDesign $st]
+    while {$d ne "NULL"} { lappend all $d; set d [$it NextDesign $st] }
+    delete_DboSessionDesignsIter $it
+    set saved {}; set released {}
+    foreach d $all {
+        set n [getName $d]
+        set m 0
+        catch { set m [$d IsModified] }
+        if {$save && $m} { DboSession_SaveDesign $s $d; lappend saved $n }
+        if {[string tolower $n] ne $active} { $s RemoveDesign $d; lappend released $n }
+    }
+    jo saved [jsa $saved] released [jsa $released]
+}
+
 # Calls body for every page: vars sch (name), pg (page object), pgName
 proc ::orcadMcp::api::forPages {d schVar pgVar pgNameVar body} {
     upvar $schVar sch $pgVar pg $pgNameVar pgName

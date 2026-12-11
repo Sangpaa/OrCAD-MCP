@@ -135,8 +135,11 @@ def capture_launch(design: str = "", wait_s: int = 300, recover: bool = True, au
 
 @mcp.tool()
 def capture_quit(save: bool = False, discard: bool = False) -> str:
-    """Close Capture normally (about 3 s): save=True saves the active design first; unsaved changes without save
-    or discard are refused. Terminates it only if it does not close."""
+    """Close Capture normally (about 3 s): save=True saves the active design and every modified design opened
+    with design= first; unsaved changes without save or discard are refused. Those session designs are released
+    before closing. Terminates it only if it does not close within 60 s; then it removes the designs' lock files
+    and starts Capture once more to answer the crash prompts and close it cleanly (about 2-3 min more), so the
+    next start shows no recovery prompt."""
     return _run(capture.quit, save, discard)
 
 
