@@ -145,13 +145,29 @@ def _frame(pid: int) -> dict | None:
     return f[0] if f else None
 
 
-def quit(save: bool = False, discard: bool = False, timeout: float = 60.0) -> dict:
+def _clean_cycle() -> dict:
+    """Start Capture in automation mode (answering crash prompts) and close it normally: this clears the
+    "did not launch properly" flag a kill or a crash on exit leaves, so the next manual start shows no prompt."""
+    try:
+        lr = launch(None, 300.0, True, True)
+    except OrcadError as e:
+        return {"error": str(e)}
+    out = {"launch": {k: lr.get(k) for k in ("ok", "seconds", "recovered")}}
+    if lr.get("ok"):
+        out["quit"] = quit(False, True, 60.0, recover_after_kill=False)
+    return out
+
+
+def quit(save: bool = False, discard: bool = False, timeout: float = 60.0, recover_after_kill: bool = True) -> dict:
     """Close Capture so it can be started again (e.g. to reload a design from disk).
 
     save=True saves the active design first; unsaved changes without save or discard are refused. A Cadence Login
     window (Capture started without automation mode) is closed through Capture's own Tcl first, since it disables
-    the main window. Then the main window is closed normally and save prompts are answered. Only if Capture is
-    still running after timeout is it terminated (the next capture_launch then answers the recovery prompts)."""
+    the main window. Designs opened with design= (session only, no project window) are checked for unsaved changes
+    too, saved with save=True, and released from the session first. Then the main window is closed normally and save
+    prompts are answered. Only if Capture is still running after timeout is it terminated; then the lock files of
+    its designs are removed and, with recover_after_kill, Capture is started once more (answering the crash
+    prompts) and closed normally, so the next start shows no recovery prompt."""
     import win32con
     import win32gui
 
@@ -163,12 +179,32 @@ def quit(save: bool = False, discard: bool = False, timeout: float = 60.0) -> di
         st = tcl_json("::orcadMcp::api::modifiedState", 20)
     except OrcadError:
         st = None
+    try:
+        session = tcl_json("::orcadMcp::api::sessionDesigns", 20)
+    except OrcadError:
+        session = []
+    # Designs opened with design= live only in the Dbo session (no project window): the active-design check
+    # misses them, and Capture was seen to hang on exit holding several of them (then killed, leaving lock files
+    # and a recovery prompt). Save or refuse like the active design, then release them before closing.
+    dirty = [d["path"] for d in session if d.get("modified")]
+    if dirty and not (save or discard):
+        raise OrcadError(f"unsaved changes in {dirty}: pass save=True or discard=True")
     saved = None
     if save and st and st.get("active"):
         saved = tcl_json("::orcadMcp::api::saveDesign {}", 120)
         steps.append("saved active design")
     elif st and st.get("modified") and not discard:
         raise OrcadError("the active design has unsaved changes: pass save=True or discard=True")
+    if session:
+        try:
+            rel = tcl_json(f"::orcadMcp::api::releaseSession {1 if save else 0}", 120)
+            if rel.get("saved"):
+                steps.append(f"saved {rel['saved']}")
+            if rel.get("released"):
+                steps.append(f"released {len(rel['released'])} session design(s)")
+        except OrcadError as e:
+            steps.append(f"release failed: {e}")
+    design_paths = [d["path"] for d in session] + ([st["name"]] if st and st.get("name") else [])
     if any(w["title"] == "Cadence Login" for w in winutil.windows(pid)):
         try:
             tcl("catch {::orPrm::DestroyWidget $::orcad::capCadenceLoginUI::id}", 15)
@@ -178,15 +214,33 @@ def quit(save: bool = False, discard: bool = False, timeout: float = 60.0) -> di
         time.sleep(1)
     t0 = time.time()
     posted = False
+    crashed = False
     while time.time() - t0 < timeout:
         if not winutil.pid_alive(pid):
             (cadence.state_dir() / "capture_session.json").unlink(missing_ok=True)
-            return {"ok": True, "how": "closed", "seconds": round(time.time() - t0), "saved": saved, "steps": steps}
+            out = {"ok": True, "how": "closed", "seconds": round(time.time() - t0), "saved": saved, "steps": steps}
+            if crashed and recover_after_kill:
+                # Seen when closing a Capture started without automation: after its Cadence Login is destroyed,
+                # Capture crashes on exit (crash report), which makes the next start prompt for recovery.
+                out["crashed_on_exit"] = True
+                out["recovery_run"] = _clean_cycle()
+                q = out["recovery_run"].get("quit") or {}
+                out["note"] = ("Capture crashed while exiting; it was restarted once and closed normally so the next "
+                               "start is clean" if q.get("how") == "closed" else "Capture crashed while exiting; the recovery restart did not close cleanly")
+            return out
         fr = _frame(pid)
         if fr and fr["enabled"] and not posted:
             win32gui.PostMessage(fr["hwnd"], win32con.WM_CLOSE, 0, 0)
             posted = True
             steps.append("WM_CLOSE")
+        rec = _recovery_dialog(pid)
+        if rec:
+            winutil.click(pid, rec[1], rec[0] or None)
+            steps.append(f"{rec[0] or '(untitled)'} -> {rec[1]}")
+            if posted and rec[1] == "Close":
+                crashed = True
+            if not posted:
+                continue
         for d in winutil.dialogs(pid):
             btns = d.get("buttons") or []
             texts = " ".join(d.get("texts") or [])
@@ -197,16 +251,38 @@ def quit(save: bool = False, discard: bool = False, timeout: float = 60.0) -> di
                         steps.append(f"{d.get('title') or '(untitled)'} -> {b}")
                         break
         time.sleep(1)
+    left = [{k: w.get(k) for k in ("title", "class", "texts", "buttons")} for w in winutil.windows(pid)]
     subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
     for _ in range(20):
         if not winutil.pid_alive(pid):
             break
         time.sleep(0.5)
     (cadence.state_dir() / "capture_session.json").unlink(missing_ok=True)
-    left = [w["title"] for w in winutil.windows(pid)] if winutil.pid_alive(pid) else []
-    return {"ok": not winutil.pid_alive(pid), "how": "terminated", "saved": saved, "steps": steps,
-            "note": f"did not close within {timeout:.0f} s (windows: {left}); the next capture_launch answers the "
-                    "recovery prompts"}
+    out = {"ok": not winutil.pid_alive(pid), "how": "terminated", "saved": saved, "steps": steps,
+           "windows_at_kill": left}
+    if winutil.pid_alive(pid):
+        return out
+    # A killed Capture leaves <design>.DSNlck files (the next open asks about a locked design) and makes the
+    # next start show "did not launch properly" + a crash report. Remove our lock files, and start Capture
+    # once more with recover (it answers those prompts) and close it normally, so a person starting Capture
+    # next sees neither.
+    removed = []
+    for p in design_paths:
+        lck = Path(p).with_suffix(Path(p).suffix + "lck")
+        for cand in (lck, Path(str(p) + "lck")):
+            if cand.exists():
+                try:
+                    cand.unlink()
+                    removed.append(str(cand))
+                except OSError:
+                    pass
+    out["removed_lock_files"] = removed
+    if recover_after_kill:
+        out["recovery_run"] = _clean_cycle()
+        q = out["recovery_run"].get("quit") or {}
+        out["note"] = ("Capture was killed, then restarted once and closed normally so the next start is clean"
+                       if q.get("how") == "closed" else "Capture was killed; the recovery restart did not close normally either")
+    return out
 
 
 def close_design(save: bool = False, discard: bool = False, timeout: float = 30.0) -> dict:
@@ -263,6 +339,10 @@ def _recovery_dialog(pid: int) -> tuple[str, str] | None:
             return d.get("title") or "", "No"
         if "quit unexpectedly" in texts and "Close" in (d.get("buttons") or []):
             return d.get("title") or "", "Close"
+        if "not properly closed" in texts and "Cancel" in (d.get("buttons") or []):
+            # "Capture has detected projects that were not properly closed. They will be automatically
+            # re-loaded." (after a kill, in a start without automation): Cancel skips the reload.
+            return d.get("title") or "", "Cancel"
     return None
 
 
@@ -277,7 +357,9 @@ def launch(design: str | None = None, wait_s: float = 300.0, recover: bool = Tru
     live-BOM generation on save.
 
     After a crash or kill Capture asks "did not launch properly ... Yes/No" and then shows a crash report and
-    exits; with recover=True those are answered (No, Close) and Capture is started once more."""
+    exits; with recover=True those are answered (No, Close) and Capture is started once more. Started without
+    automation after a kill it shows "projects that were not properly closed ... re-loaded" (OK/Cancel), also after
+    the bridge is up; recover answers Cancel."""
     if capture_pid():
         raise OrcadError("Capture is already running; use capture_status, or close it first.")
     sess = cadence.state_dir() / "capture_session.json"
@@ -302,6 +384,14 @@ def launch(design: str | None = None, wait_s: float = 300.0, recover: bool = Tru
                     st = tcl_json("::orcadMcp::api::status", 20)
                 except OrcadError:
                     continue
+                if recover and not automation:
+                    for _ in range(10):  # the reload prompt can appear after the bridge is up
+                        rec = _recovery_dialog(pid)
+                        if rec:
+                            winutil.click(pid, rec[1], rec[0] or None)
+                            answered.append(f"{rec[0] or '(untitled)'} -> {rec[1]}")
+                            break
+                        time.sleep(1)
                 out = {"ok": True, "seconds": round(time.time() - t0), "status": st}
                 if answered:
                     out["recovered"] = answered
